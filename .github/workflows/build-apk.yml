@@ -766,6 +766,348 @@ jobs:
           }
           DART
 
+            - name: Add live price and network indicator
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          path = Path("mobile/lib/main.dart")
+          source = path.read_text()
+
+          def replace_once(old, new):
+              global source
+
+              if source.count(old) != 1:
+                  raise RuntimeError(
+                      "Expected V0.1 source not found: "
+                      + old[:80]
+                  )
+
+              source = source.replace(old, new, 1)
+
+          replace_once(
+              "double exposure = 0;",
+              """double exposure = 0;
+
+            double previousPrice = 0;
+            int networkLatency = 0;
+            Timer? dashboardTimer;
+            bool attemptedQuote = false;
+          """
+          )
+
+          replace_once(
+              "super.initState();",
+              """super.initState();
+
+              dashboardTimer = Timer.periodic(
+                const Duration(seconds: 1),
+                (_) {
+                  if (mounted) {
+                    setState(() {});
+                  }
+                },
+              );
+          """
+          )
+
+          replace_once(
+              "timer?.cancel();",
+              """timer?.cancel();
+              dashboardTimer?.cancel();"""
+          )
+
+          replace_once(
+              "busy = true;",
+              """busy = true;
+
+              final requestWatch = Stopwatch()..start();"""
+          )
+
+          replace_once(
+              "final json = jsonDecode(response.body);",
+              """requestWatch.stop();
+
+                final json = jsonDecode(response.body);"""
+          )
+
+          replace_once(
+              "bid = newBid;",
+              """previousPrice =
+                    connected && fresh ? price : 0;
+
+                  networkLatency =
+                      requestWatch.elapsedMilliseconds;
+
+                  attemptedQuote = true;
+
+                  bid = newBid;"""
+          )
+
+          replace_once(
+              "connected = false;\n        status =",
+              """connected = false;
+                  attemptedQuote = true;
+                  status ="""
+          )
+
+          widget = r'''
+            Color get networkColor {
+              if (!attemptedQuote) {
+                return Colors.orange;
+              }
+
+              if (!connected) {
+                return red;
+              }
+
+              if (!fresh || quoteAge >= 6) {
+                return Colors.orange;
+              }
+
+              if (networkLatency <= 250) {
+                return green;
+              }
+
+              if (networkLatency <= 500) {
+                return Colors.amber;
+              }
+
+              if (networkLatency <= 1000) {
+                return Colors.orange;
+              }
+
+              return red;
+            }
+
+            int get quoteAge {
+              if (quoteTime == null) {
+                return 0;
+              }
+
+              return DateTime.now()
+                  .difference(quoteTime!)
+                  .inSeconds;
+            }
+
+            Color get movementColor {
+              if (!fresh || previousPrice == 0) {
+                return Colors.white;
+              }
+
+              if (price > previousPrice) {
+                return green;
+              }
+
+              if (price < previousPrice) {
+                return red;
+              }
+
+              return Colors.white;
+            }
+
+            String get movementSymbol {
+              if (!fresh || previousPrice == 0) {
+                return '';
+              }
+
+              if (price > previousPrice) {
+                return '▲';
+              }
+
+              if (price < previousPrice) {
+                return '▼';
+              }
+
+              return '—';
+            }
+
+            String get networkQuality {
+              if (!attemptedQuote) {
+                return 'CONNECTING';
+              }
+
+              if (!connected) {
+                return 'UNAVAILABLE';
+              }
+
+              if (!fresh) {
+                return 'STALE DATA';
+              }
+
+              if (quoteAge >= 6) {
+                return 'DELAYED';
+              }
+
+              if (networkLatency < 100) {
+                return 'EXCELLENT';
+              }
+
+              if (networkLatency <= 250) {
+                return 'GOOD';
+              }
+
+              if (networkLatency <= 500) {
+                return 'MODERATE';
+              }
+
+              if (networkLatency <= 1000) {
+                return 'SLOW';
+              }
+
+              return 'VERY SLOW';
+            }
+
+            Widget liveIndicator() {
+              final currentPriceText = fresh
+                  ? 'ETH \$${price.toStringAsFixed(2)} '
+                    '$movementSymbol'
+                  : attemptedQuote
+                      ? 'PRICE UNAVAILABLE'
+                      : 'ETH CONNECTING';
+
+              final latencyText = fresh
+                  ? '$networkLatency ms'
+                  : '-- ms';
+
+              return Container(
+                height: 66,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                decoration: const BoxDecoration(
+                  color: Color(0xFF101A29),
+                  border: Border(
+                    bottom: BorderSide(
+                      color: Color(0xFF26354C),
+                    ),
+                  ),
+                ),
+                child: Column(
+                  mainAxisAlignment:
+                      MainAxisAlignment.center,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.circle,
+                          size: 10,
+                          color: networkColor,
+                        ),
+
+                        const SizedBox(width: 7),
+
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                currentPriceText,
+                                style: TextStyle(
+                                  color: movementColor,
+                                  fontSize: 18,
+                                  fontWeight:
+                                      FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                        Icon(
+                          fresh
+                              ? Icons.network_check
+                              : Icons.signal_wifi_off,
+                          color: networkColor,
+                          size: 20,
+                        ),
+
+                        const SizedBox(width: 5),
+
+                        Text(
+                          latencyText,
+                          style: TextStyle(
+                            color: networkColor,
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 4),
+
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            fresh
+                                ? 'Delta India • Updated '
+                                  '${quoteAge}s ago'
+                                : 'Delta India • '
+                                  'Waiting for quote',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white60,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+
+                        const SizedBox(width: 6),
+
+                        Text(
+                          networkQuality,
+                          style: TextStyle(
+                            color: networkColor,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }
+
+          '''
+
+          replace_once(
+              "void liveMode() {",
+              widget + "\n  void liveMode() {"
+          )
+
+          replace_once(
+              "appBar: AppBar(",
+              """appBar: AppBar(
+                  bottom: PreferredSize(
+                    preferredSize:
+                        const Size.fromHeight(66),
+                    child: liveIndicator(),
+                  ),"""
+          )
+
+          source = source.replace(
+              "Icons.psychology_alt",
+              "Icons.smart_toy_outlined"
+          )
+
+          source = source.replace(
+              "TEST VERSION 0.1",
+              "TEST VERSION 0.2"
+          )
+
+          path.write_text(source)
+
+          print("Live price indicator added")
+          print("Network latency indicator added")
+          print("Quote freshness monitoring added")
+
+          PY
       - name: Format application source
         working-directory: mobile
         run: |
