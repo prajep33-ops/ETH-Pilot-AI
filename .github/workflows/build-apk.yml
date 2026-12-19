@@ -766,7 +766,7 @@ jobs:
           }
           DART
 
-            - name: Add live price and network indicator
+      - name: Add live price and network indicator
         run: |
           python3 <<'PY'
           from pathlib import Path
