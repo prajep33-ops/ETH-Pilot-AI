@@ -1,0 +1,814 @@
+name: ETH Pilot AI - Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Android project
+        run: |
+          flutter create \
+            --platforms=android \
+            --org=com.ethpilot \
+            --project-name=eth_pilot_ai \
+            mobile
+
+          cd mobile
+
+          flutter pub add http intl
+
+          rm -f test/widget_test.dart
+
+      - name: Configure Android application
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path(
+              "mobile/android/app/src/main/AndroidManifest.xml"
+          )
+
+          text = p.read_text()
+
+          text = text.replace(
+              "<application",
+              '<uses-permission android:name="android.permission.INTERNET"/>\n    <application',
+              1
+          )
+
+          text = text.replace(
+              'android:label="eth_pilot_ai"',
+              'android:label="ETH Pilot AI"'
+          )
+
+          p.write_text(text)
+          PY
+
+      - name: Create ETH Pilot AI application
+        run: |
+          cat > mobile/lib/main.dart <<'DART'
+          import 'dart:async';
+          import 'dart:convert';
+
+          import 'package:flutter/material.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:intl/intl.dart';
+
+          void main() {
+            runApp(const PilotApp());
+          }
+
+          class PilotApp extends StatelessWidget {
+            const PilotApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                debugShowCheckedModeBanner: false,
+                title: 'ETH Pilot AI',
+                theme: ThemeData(
+                  brightness: Brightness.dark,
+                  useMaterial3: true,
+                  scaffoldBackgroundColor:
+                      const Color(0xFF090F1C),
+                  colorScheme: ColorScheme.fromSeed(
+                    seedColor: const Color(0xFF00C896),
+                    brightness: Brightness.dark,
+                  ),
+                ),
+                home: const Dashboard(),
+              );
+            }
+          }
+
+          class Dashboard extends StatefulWidget {
+            const Dashboard({super.key});
+
+            @override
+            State<Dashboard> createState() =>
+                _DashboardState();
+          }
+
+          class _DashboardState extends State<Dashboard> {
+            static const green = Color(0xFF00D39B);
+            static const red = Color(0xFFFF526D);
+            static const panel = Color(0xFF141F32);
+
+            final inr = NumberFormat.currency(
+              locale: 'en_IN',
+              symbol: '₹',
+              decimalDigits: 2,
+            );
+
+            double balance = 100000;
+            double bid = 0;
+            double ask = 0;
+            double entry = 0;
+            double exposure = 0;
+
+            String side = '';
+            String status = 'Connecting to exchange...';
+
+            bool connected = false;
+            bool stopped = false;
+            bool busy = false;
+
+            DateTime? quoteTime;
+            Timer? timer;
+
+            final List<String> history = [];
+
+            @override
+            void initState() {
+              super.initState();
+
+              refreshPrice();
+
+              timer = Timer.periodic(
+                const Duration(seconds: 5),
+                (_) => refreshPrice(),
+              );
+            }
+
+            @override
+            void dispose() {
+              timer?.cancel();
+              super.dispose();
+            }
+
+            bool get fresh {
+              if (!connected || quoteTime == null) {
+                return false;
+              }
+
+              final age = DateTime.now()
+                  .difference(quoteTime!);
+
+              return !age.isNegative &&
+                  age.inSeconds < 12;
+            }
+
+            double get price => (bid + ask) / 2;
+
+            double get profit {
+              if (side.isEmpty || entry <= 0) {
+                return 0;
+              }
+
+              final exitPrice =
+                  side == 'LONG' ? bid : ask;
+
+              final direction =
+                  side == 'LONG' ? 1.0 : -1.0;
+
+              return exposure *
+                  ((exitPrice - entry) / entry) *
+                  direction;
+            }
+
+            Future<void> refreshPrice() async {
+              if (busy) return;
+
+              busy = true;
+
+              try {
+                final response = await http.get(
+                  Uri.parse(
+                    'https://api.india.delta.exchange'
+                    '/v2/tickers/ETHUSD',
+                  ),
+                ).timeout(
+                  const Duration(seconds: 8),
+                );
+
+                if (response.statusCode != 200) {
+                  throw Exception('Exchange unavailable');
+                }
+
+                final json = jsonDecode(response.body);
+
+                if (json['success'] != true) {
+                  throw Exception('Exchange API error');
+                }
+
+                final quotes = json['result']['quotes'];
+
+                final newBid = double.parse(
+                  quotes['best_bid'].toString(),
+                );
+
+                final newAsk = double.parse(
+                  quotes['best_ask'].toString(),
+                );
+
+                if (!newBid.isFinite ||
+                    !newAsk.isFinite ||
+                    newBid <= 0 ||
+                    newAsk < newBid) {
+                  throw Exception('Invalid price');
+                }
+
+                if (!mounted) return;
+
+                setState(() {
+                  bid = newBid;
+                  ask = newAsk;
+                  quoteTime = DateTime.now();
+                  connected = true;
+                  status = 'Delta India • Quote received';
+                });
+
+                if (stopped && side.isNotEmpty) {
+                  closeTrade();
+                }
+              } catch (_) {
+                if (!mounted) return;
+
+                setState(() {
+                  connected = false;
+                  status = 'Market data unavailable';
+                });
+              } finally {
+                busy = false;
+              }
+            }
+
+            void alert(String text) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(text)),
+              );
+            }
+
+            void openTrade(String direction) {
+              if (stopped ||
+                  !fresh ||
+                  side.isNotEmpty ||
+                  balance <= 0) {
+                return;
+              }
+
+              setState(() {
+                side = direction;
+
+                entry = direction == 'LONG'
+                    ? ask
+                    : bid;
+
+                exposure = balance * 0.10;
+
+                history.insert(
+                  0,
+                  'OPEN $side • \$${entry.toStringAsFixed(2)}',
+                );
+              });
+
+              alert('Paper $direction opened');
+            }
+
+            void closeTrade() {
+              if (side.isEmpty) return;
+
+              if (!fresh) {
+                alert('Waiting for fresh price');
+                return;
+              }
+
+              final pnl = profit;
+
+              setState(() {
+                history.insert(
+                  0,
+                  'CLOSE $side • ${inr.format(pnl)}',
+                );
+
+                balance += pnl;
+                side = '';
+                entry = 0;
+                exposure = 0;
+              });
+
+              alert(
+                'Paper trade closed: ${inr.format(pnl)}',
+              );
+            }
+
+            void emergencyStop() {
+              setState(() {
+                stopped = true;
+              });
+
+              if (side.isNotEmpty) {
+                closeTrade();
+              }
+
+              alert(
+                side.isEmpty
+                    ? 'Emergency stop activated'
+                    : 'Entries blocked. Waiting to close.',
+              );
+            }
+
+            void liveMode() {
+              showDialog<void>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  icon: const Icon(
+                    Icons.lock_outline,
+                    color: red,
+                    size: 44,
+                  ),
+                  title: const Text(
+                    'Live Trading Locked',
+                  ),
+                  content: const Text(
+                    'This is the paper trading test build.\n\n'
+                    'Real money execution requires a secure '
+                    'backend, verified exchange integration '
+                    'and user authorization.\n\n'
+                    'No real orders can be placed.',
+                  ),
+                  actions: [
+                    FilledButton(
+                      onPressed: () =>
+                          Navigator.pop(context),
+                      child: const Text('OK'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget card(Widget child) {
+              return Container(
+                padding: const EdgeInsets.all(18),
+                margin: const EdgeInsets.only(bottom: 15),
+                decoration: BoxDecoration(
+                  color: panel,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: child,
+              );
+            }
+
+            Widget row(
+              String label,
+              String value,
+              Color color,
+            ) {
+              return Padding(
+                padding:
+                    const EdgeInsets.symmetric(vertical: 7),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: const TextStyle(
+                          color: Colors.white60,
+                        ),
+                      ),
+                    ),
+                    Flexible(
+                      child: Text(
+                        value,
+                        textAlign: TextAlign.end,
+                        style: TextStyle(
+                          color: color,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget button(
+              String label,
+              Color color,
+              VoidCallback? action,
+            ) {
+              return SizedBox(
+                width: double.infinity,
+                height: 52,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: color,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius:
+                          BorderRadius.circular(14),
+                    ),
+                  ),
+                  onPressed: action,
+                  child: Text(
+                    label,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final canTrade = fresh &&
+                  !stopped &&
+                  side.isEmpty &&
+                  balance > 0;
+
+              final realized = balance - 100000;
+
+              return Scaffold(
+                appBar: AppBar(
+                  backgroundColor: Colors.transparent,
+                  title: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.bolt, color: green),
+                      SizedBox(width: 6),
+                      Text(
+                        'ETH PILOT AI',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  actions: [
+                    IconButton(
+                      onPressed: refreshPrice,
+                      icon: const Icon(Icons.refresh),
+                    ),
+                  ],
+                ),
+                body: SafeArea(
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      Text(
+                        status,
+                        style: TextStyle(
+                          color: fresh
+                              ? green
+                              : Colors.orange,
+                        ),
+                      ),
+
+                      const SizedBox(height: 16),
+
+                      Row(
+                        children: [
+                          Expanded(
+                            child: button(
+                              'PAPER',
+                              const Color(0xFF008D69),
+                              () => alert(
+                                'Paper mode active',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: button(
+                              '🔒 LIVE',
+                              const Color(0xFF673040),
+                              liveMode,
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 16),
+
+                      card(
+                        Column(
+                          crossAxisAlignment:
+                              CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'VIRTUAL BALANCE',
+                              style: TextStyle(
+                                color: Colors.white60,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            FittedBox(
+                              child: Text(
+                                inr.format(balance),
+                                style: const TextStyle(
+                                  fontSize: 34,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            const Divider(height: 28),
+                            row(
+                              'Realized P&L',
+                              inr.format(realized),
+                              realized >= 0 ? green : red,
+                            ),
+                            row(
+                              'Open P&L',
+                              side.isNotEmpty && !fresh
+                                  ? 'Unavailable'
+                                  : inr.format(profit),
+                              profit >= 0 ? green : red,
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      card(
+                        Column(
+                          crossAxisAlignment:
+                              CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'ETH / USD',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              fresh
+                                  ? '\$${price.toStringAsFixed(2)}'
+                                  : 'Waiting for price',
+                              style: const TextStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            row(
+                              'Best Bid',
+                              fresh
+                                  ? '\$${bid.toStringAsFixed(2)}'
+                                  : '--',
+                              green,
+                            ),
+                            row(
+                              'Best Ask',
+                              fresh
+                                  ? '\$${ask.toStringAsFixed(2)}'
+                                  : '--',
+                              red,
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      card(
+                        const Column(
+                          children: [
+                            Icon(
+                              Icons.psychology_alt,
+                              color: Colors.orange,
+                              size: 46,
+                            ),
+                            SizedBox(height: 10),
+                            Text(
+                              'AI DECISION',
+                              style: TextStyle(
+                                color: Colors.white60,
+                              ),
+                            ),
+                            SizedBox(height: 8),
+                            Text(
+                              'HOLD',
+                              style: TextStyle(
+                                fontSize: 32,
+                                color: Colors.orange,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            SizedBox(height: 8),
+                            Text(
+                              'AI engine integration pending.',
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      if (side.isNotEmpty)
+                        card(
+                          Column(
+                            children: [
+                              const Text(
+                                'OPEN PAPER POSITION',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              row(
+                                'Position',
+                                side,
+                                side == 'LONG'
+                                    ? green
+                                    : red,
+                              ),
+                              row(
+                                'Entry',
+                                '\$${entry.toStringAsFixed(2)}',
+                                Colors.white,
+                              ),
+                              row(
+                                'Exposure',
+                                inr.format(exposure),
+                                Colors.white,
+                              ),
+                              row(
+                                'Profit / Loss',
+                                fresh
+                                    ? inr.format(profit)
+                                    : 'Unavailable',
+                                profit >= 0 ? green : red,
+                              ),
+                              const SizedBox(height: 12),
+                              button(
+                                'CLOSE POSITION',
+                                const Color(0xFFBE304A),
+                                fresh ? closeTrade : null,
+                              ),
+                            ],
+                          ),
+                        ),
+
+                      Row(
+                        children: [
+                          Expanded(
+                            child: button(
+                              'BUY / LONG',
+                              const Color(0xFF008D69),
+                              canTrade
+                                  ? () => openTrade('LONG')
+                                  : null,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: button(
+                              'SELL / SHORT',
+                              const Color(0xFFCA344F),
+                              canTrade
+                                  ? () => openTrade('SHORT')
+                                  : null,
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 14),
+
+                      button(
+                        'START AI BOT • PENDING',
+                        green,
+                        null,
+                      ),
+
+                      const SizedBox(height: 14),
+
+                      button(
+                        stopped
+                            ? 'RESUME PAPER TRADING'
+                            : 'EMERGENCY STOP',
+                        stopped
+                            ? Colors.orange.shade800
+                            : const Color(0xFFB71D38),
+                        stopped
+                            ? side.isEmpty
+                                ? () {
+                                    setState(() {
+                                      stopped = false;
+                                    });
+                                  }
+                                : null
+                            : emergencyStop,
+                      ),
+
+                      const SizedBox(height: 18),
+
+                      card(
+                        Column(
+                          crossAxisAlignment:
+                              CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'TRADE HISTORY',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            if (history.isEmpty)
+                              const Text(
+                                'No paper trades yet.',
+                              ),
+                            for (final item
+                                in history.take(20))
+                              Padding(
+                                padding: const EdgeInsets.only(
+                                  bottom: 8,
+                                ),
+                                child: Text(item),
+                              ),
+                          ],
+                        ),
+                      ),
+
+                      const Text(
+                        'ETH PILOT AI • TEST VERSION 0.1\n'
+                        'Paper trading only. Session data resets '
+                        'when the application restarts.\n'
+                        'Fees and funding not included.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white54,
+                          fontSize: 11,
+                        ),
+                      ),
+
+                      const SizedBox(height: 24),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+          DART
+
+      - name: Format application source
+        working-directory: mobile
+        run: |
+          dart format lib/main.dart
+          flutter pub get
+
+      - name: Check project
+        working-directory: mobile
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Android APK
+        working-directory: mobile
+        run: flutter build apk --debug
+
+      - name: Prepare APK
+        run: |
+          mkdir -p output
+
+          cp mobile/build/app/outputs/flutter-apk/app-debug.apk \
+            output/ETH-Pilot-AI-v0.1.apk
+
+          sha256sum output/ETH-Pilot-AI-v0.1.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-AI-APK
+          path: output/ETH-Pilot-AI-v0.1.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Prepare project source
+        working-directory: mobile
+        run: flutter clean
+
+      - name: Upload complete source folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-AI-Source
+          path: |
+            mobile/
+            !mobile/android/local.properties
+            !mobile/android/.gradle/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
