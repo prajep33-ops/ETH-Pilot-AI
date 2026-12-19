@@ -2223,4 +2223,25 @@ jobs:
             > output/SHA256.txt
 
       - name: Upload Android APK
-        uses: 
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-AI-V1-APK
+          path: output/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Clean generated project
+        working-directory: paper
+        run: flutter clean
+
+      - name: Upload complete source project
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-AI-V1-Source
+          path: |
+            paper/
+            !paper/android/local.properties
+            !paper/android/.gradle/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: error
