@@ -1,0 +1,2226 @@
+name: ETH Pilot AI V1 Paper Trading
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paper-v1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Flutter application
+        run: |
+          flutter create \
+            --platforms=android \
+            --org=com.ethpilot \
+            --project-name=eth_pilot_paper \
+            paper
+
+          cd paper
+          flutter pub add http intl sqflite
+          rm -f test/widget_test.dart
+
+      - name: Configure Android permissions
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          p = Path("paper/android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          s = s.replace(
+              "<application",
+              '<uses-permission android:name="android.permission.INTERNET"/>\n    <application',
+              1
+          )
+          s = s.replace(
+              'android:label="eth_pilot_paper"',
+              'android:label="ETH Pilot Paper"'
+          )
+          p.write_text(s)
+          PY
+
+      - name: Create technical analysis engine
+        run: |
+          cat > paper/lib/engine.dart <<'DART'
+          import 'dart:math' as math;
+
+          double number(dynamic value) =>
+              double.parse(value.toString());
+
+          class Candle {
+            final int time;
+            final double open;
+            final double high;
+            final double low;
+            final double close;
+            final double volume;
+
+            Candle(Map<dynamic, dynamic> data)
+                : time = number(data['time']).toInt(),
+                  open = number(data['open']),
+                  high = number(data['high']),
+                  low = number(data['low']),
+                  close = number(data['close']),
+                  volume = number(data['volume']) {
+              if (![open, high, low, close, volume]
+                      .every((e) => e.isFinite) ||
+                  low <= 0 ||
+                  volume < 0 ||
+                  high < math.max(open, close) ||
+                  low > math.min(open, close)) {
+                throw FormatException('Invalid candle');
+              }
+            }
+          }
+
+          List<double> smooth(
+            List<double> values,
+            double alpha,
+          ) {
+            final output = <double>[values.first];
+
+            for (int i = 1; i < values.length; i++) {
+              output.add(
+                alpha * values[i] +
+                    (1 - alpha) * output.last,
+              );
+            }
+
+            return output;
+          }
+
+          List<double> ema(List<double> values, int period) =>
+              smooth(values, 2 / (period + 1));
+
+          String trend(List<Candle> candles) {
+            final prices =
+                candles.map((e) => e.close).toList();
+
+            final fast = ema(prices, 9).last;
+            final slow = ema(prices, 21).last;
+            final long = ema(prices, 200).last;
+
+            if (fast > slow && prices.last > long) {
+              return 'BULLISH';
+            }
+
+            if (fast < slow && prices.last < long) {
+              return 'BEARISH';
+            }
+
+            return 'NEUTRAL';
+          }
+
+          class Analysis {
+            final List<Candle> candles;
+            final String trend15;
+            final String trend60;
+
+            double e9 = 0;
+            double e21 = 0;
+            double e50 = 0;
+            double e200 = 0;
+            double rsi = 50;
+            double macd = 0;
+            double atr = 0;
+            double adx = 0;
+            double plusDI = 0;
+            double minusDI = 0;
+            double volumeRatio = 0;
+            double vwap = 0;
+
+            int longScore = 0;
+            int shortScore = 0;
+
+            bool crossUp = false;
+            bool crossDown = false;
+
+            String decision = 'HOLD';
+            String reason = 'Waiting for confirmation';
+
+            Analysis(
+              this.candles,
+              this.trend15,
+              this.trend60,
+              int minimumScore,
+            ) {
+              if (candles.length < 250) {
+                throw StateError('Insufficient history');
+              }
+
+              final p = candles.map((e) => e.close).toList();
+              final n = p.length;
+              final last = candles.last;
+
+              final fast = ema(p, 9);
+              final slow = ema(p, 21);
+
+              e9 = fast.last;
+              e21 = slow.last;
+              e50 = ema(p, 50).last;
+              e200 = ema(p, 200).last;
+
+              crossUp = fast[n - 2] <= slow[n - 2] &&
+                  e9 > e21;
+
+              crossDown = fast[n - 2] >= slow[n - 2] &&
+                  e9 < e21;
+
+              final gains = <double>[0];
+              final losses = <double>[0];
+              final ranges = <double>[
+                candles.first.high - candles.first.low
+              ];
+
+              final upDM = <double>[0];
+              final downDM = <double>[0];
+
+              for (int i = 1; i < n; i++) {
+                final a = candles[i - 1];
+                final b = candles[i];
+
+                final delta = b.close - a.close;
+
+                gains.add(math.max(0.0, delta));
+                losses.add(math.max(0.0, -delta));
+
+                ranges.add(math.max(
+                  b.high - b.low,
+                  math.max(
+                    (b.high - a.close).abs(),
+                    (b.low - a.close).abs(),
+                  ),
+                ));
+
+                final up = b.high - a.high;
+                final down = a.low - b.low;
+
+                upDM.add(up > down && up > 0 ? up : 0.0);
+                downDM.add(
+                  down > up && down > 0 ? down : 0.0,
+                );
+              }
+
+              final gain = smooth(gains, 1 / 14).last;
+              final loss = smooth(losses, 1 / 14).last;
+
+              rsi = gain + loss == 0
+                  ? 50.0
+                  : 100 * gain / (gain + loss);
+
+              final m12 = ema(p, 12);
+              final m26 = ema(p, 26);
+
+              final line = List<double>.generate(
+                n,
+                (i) => m12[i] - m26[i],
+              );
+
+              macd = line.last - ema(line, 9).last;
+
+              final atrList = smooth(ranges, 1 / 14);
+              atr = atrList.last;
+
+              final upList = smooth(upDM, 1 / 14);
+              final downList = smooth(downDM, 1 / 14);
+
+              final dx = <double>[];
+
+              for (int i = 0; i < n; i++) {
+                final tr = atrList[i];
+
+                final pos =
+                    tr > 0 ? 100 * upList[i] / tr : 0.0;
+
+                final neg =
+                    tr > 0 ? 100 * downList[i] / tr : 0.0;
+
+                dx.add(
+                  pos + neg == 0
+                      ? 0.0
+                      : 100 * (pos - neg).abs() /
+                          (pos + neg),
+                );
+
+                plusDI = pos;
+                minusDI = neg;
+              }
+
+              adx = smooth(dx, 1 / 14).last;
+
+              final volumeAverage = candles
+                      .sublist(n - 21, n - 1)
+                      .fold<double>(
+                        0,
+                        (s, c) => s + c.volume,
+                      ) /
+                  20;
+
+              volumeRatio = volumeAverage > 0
+                  ? last.volume / volumeAverage
+                  : 0.0;
+
+              final session = last.time ~/ 86400;
+
+              double total = 0;
+              double volume = 0;
+
+              for (final c in candles) {
+                if (c.time ~/ 86400 == session) {
+                  total +=
+                      ((c.high + c.low + c.close) / 3) *
+                          c.volume;
+
+                  volume += c.volume;
+                }
+              }
+
+              if (volume <= 0) {
+                throw StateError('Session VWAP unavailable');
+              }
+
+              vwap = total / volume;
+
+              final price = last.close;
+
+              final bullTrend =
+                  e9 > e21 && price > e50 && price > e200;
+
+              final bearTrend =
+                  e9 < e21 && price < e50 && price < e200;
+
+              final bullRSI = rsi >= 55 && rsi <= 70;
+              final bearRSI = rsi >= 30 && rsi <= 45;
+
+              final bullVolume =
+                  volumeRatio >= 1.2 && price > last.open;
+
+              final bearVolume =
+                  volumeRatio >= 1.2 && price < last.open;
+
+              final bullADX = adx >= 25 && plusDI > minusDI;
+              final bearADX = adx >= 25 && minusDI > plusDI;
+
+              final bullMTF = trend15 == 'BULLISH' &&
+                  trend60 == 'BULLISH';
+
+              final bearMTF = trend15 == 'BEARISH' &&
+                  trend60 == 'BEARISH';
+
+              if (bullTrend) longScore += 20;
+              if (bearTrend) shortScore += 20;
+
+              if (bullRSI) longScore += 10;
+              if (bearRSI) shortScore += 10;
+
+              if (macd > 0) longScore += 15;
+              if (macd < 0) shortScore += 15;
+
+              if (price > vwap) longScore += 10;
+              if (price < vwap) shortScore += 10;
+
+              if (bullADX) longScore += 10;
+              if (bearADX) shortScore += 10;
+
+              if (bullVolume) longScore += 10;
+              if (bearVolume) shortScore += 10;
+
+              if (bullMTF) longScore += 15;
+              if (bearMTF) shortScore += 15;
+
+              final volatility = atr / price * 100;
+
+              final failures = <String>[];
+
+              if (adx < 25) {
+                failures.add('ADX below 25');
+              }
+
+              if (volumeRatio < 1.2) {
+                failures.add('Insufficient volume');
+              }
+
+              if (volatility < 0.1 || volatility > 3) {
+                failures.add('Volatility outside limits');
+              }
+
+              if (!crossUp && !crossDown) {
+                failures.add('No fresh EMA crossover');
+              }
+
+              if ((longScore - shortScore).abs() < 20) {
+                failures.add('Conflicting signals');
+              }
+
+              if (failures.isNotEmpty) {
+                reason = failures.join(' • ');
+                return;
+              }
+
+              if (crossUp &&
+                  bullTrend &&
+                  bullRSI &&
+                  macd > 0 &&
+                  bullADX &&
+                  bullVolume &&
+                  trend60 != 'BEARISH' &&
+                  trend15 != 'BEARISH' &&
+                  longScore >= minimumScore) {
+                decision = 'BUY';
+                reason = 'Bullish EMA crossover, RSI, MACD, '
+                    'ADX and volume confirmed';
+              } else if (crossDown &&
+                  bearTrend &&
+                  bearRSI &&
+                  macd < 0 &&
+                  bearADX &&
+                  bearVolume &&
+                  trend60 != 'BULLISH' &&
+                  trend15 != 'BULLISH' &&
+                  shortScore >= minimumScore) {
+                decision = 'SELL';
+                reason = 'Bearish EMA crossover, RSI, MACD, '
+                    'ADX and volume confirmed';
+              } else {
+                reason = 'Mandatory momentum, higher timeframe '
+                    'or score confirmation missing';
+              }
+            }
+          }
+
+          class TradePlan {
+            final double entry;
+            final double distance;
+            final double exposure;
+            final double risk;
+            final double rr;
+
+            TradePlan(
+              this.entry,
+              this.distance,
+              this.exposure,
+              this.risk,
+              this.rr,
+            );
+
+            static TradePlan? calculate({
+              required double price,
+              required double atr,
+              required double balance,
+              required double riskPercent,
+              required double riskRemaining,
+              required int direction,
+              required double fee,
+              required double slip,
+            }) {
+              if (price <= 0 ||
+                  atr <= 0 ||
+                  balance <= 0 ||
+                  riskRemaining <= 0) {
+                return null;
+              }
+
+              final entry = price * (1 + direction * slip);
+              final distance = atr * 1.5;
+              final stop = entry - direction * distance;
+
+              final target1 = entry + direction * distance;
+              final target2 = entry + direction * distance * 3;
+
+              if (stop <= 0 || target1 <= 0 || target2 <= 0) {
+                return null;
+              }
+
+              double result(double trigger) {
+                final fill = trigger * (1 - direction * slip);
+
+                return direction * (fill - entry) / entry -
+                    fee * (1 + fill / entry);
+              }
+
+              final loss = -result(stop);
+              final reward =
+                  0.25 * result(target1) +
+                  0.75 * result(target2);
+
+              if (loss <= 0 || reward <= 0) {
+                return null;
+              }
+
+              final rr = reward / loss;
+
+              final budget = math.min(
+                balance * riskPercent / 100,
+                riskRemaining,
+              );
+
+              final exposure = math.min(
+                budget / loss,
+                balance * 0.25 * 2 / (1 + 2 * fee),
+              );
+
+              if (exposure <= 0 || !exposure.isFinite) {
+                return null;
+              }
+
+              return TradePlan(
+                entry,
+                distance,
+                exposure,
+                exposure * loss,
+                rr,
+              );
+            }
+          }
+          DART
+
+      - name: Create autonomous paper trading application
+        run: |
+          cat > paper/lib/main.dart <<'DART'
+          import 'dart:async';
+          import 'dart:convert';
+          import 'dart:math' as math;
+
+          import 'package:flutter/material.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:intl/intl.dart';
+          import 'package:sqflite/sqflite.dart';
+
+          import 'engine.dart';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const Pilot());
+          }
+
+          class Pilot extends StatelessWidget {
+            const Pilot({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'ETH Pilot AI V1',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  useMaterial3: true,
+                  brightness: Brightness.dark,
+                  scaffoldBackgroundColor:
+                      const Color(0xFF090F1C),
+                  colorScheme: ColorScheme.fromSeed(
+                    seedColor: const Color(0xFF00D39B),
+                    brightness: Brightness.dark,
+                  ),
+                ),
+                home: const Dashboard(),
+              );
+            }
+          }
+
+          class Dashboard extends StatefulWidget {
+            const Dashboard({super.key});
+
+            @override
+            State<Dashboard> createState() => _Dashboard();
+          }
+
+          class _Dashboard extends State<Dashboard>
+              with WidgetsBindingObserver {
+            static const green = Color(0xFF00D39B);
+            static const red = Color(0xFFFF526D);
+            static const orange = Color(0xFFFFAA22);
+            static const panel = Color(0xFF152033);
+
+            static const fee = 0.0005;
+            static const slip = 0.0002;
+
+            final inr = NumberFormat.currency(
+              locale: 'en_IN',
+              symbol: '₹',
+              decimalDigits: 2,
+            );
+
+            final client = http.Client();
+
+            Database? db;
+            Timer? timer;
+
+            bool ready = false;
+            bool active = true;
+            bool auto = false;
+            bool locked = false;
+            bool connected = false;
+            bool busy = false;
+            bool analyzing = false;
+            bool interrupted = false;
+            bool storageFailed = false;
+
+            double balance = 100000;
+            double initial = 100000;
+            double dayStart = 100000;
+            double riskPercent = 0.5;
+            double dailyLimit = 2;
+
+            double bid = 0;
+            double ask = 0;
+            double previous = 0;
+
+            int minimumScore = 80;
+            int maxTrades = 5;
+            int tradesToday = 0;
+            int consecutiveLosses = 0;
+            int cooldown = 0;
+            int latency = 0;
+            int lastSignal = 0;
+            int lastAnalysisTry = 0;
+            int requestGeneration = 0;
+
+            String day = '';
+            String message = 'Loading paper account';
+            String analysisError = '';
+
+            DateTime? received;
+
+            Analysis? analysis;
+
+            Map<String, dynamic>? position;
+
+            List<Map<String, dynamic>> history = [];
+
+            Future<void> writes = Future.value();
+
+            int get now =>
+                DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+            int get closedCandle => (now ~/ 300 - 1) * 300;
+
+            double get price => (bid + ask) / 2;
+
+            int get quoteAge => received == null
+                ? 999
+                : DateTime.now().difference(received!).inSeconds;
+
+            bool get fresh =>
+                connected && quoteAge >= 0 && quoteAge < 8;
+
+            bool get analysisFresh =>
+                analysis != null &&
+                analysis!.candles.last.time == closedCandle;
+
+            double get spread => price > 0
+                ? (ask - bid) / price * 100
+                : 100;
+
+            String get today => DateFormat('yyyy-MM-dd').format(
+              DateTime.now().toUtc().add(
+                const Duration(hours: 5, minutes: 30),
+              ),
+            );
+
+            String money(double value) => inr.format(value);
+
+            double value(String key) =>
+                number(position![key]);
+
+            int get direction =>
+                position!['side'] == 'LONG' ? 1 : -1;
+
+            double get exitPrice => direction == 1 ? bid : ask;
+
+            double pnlFor(double exposure) {
+              final entry = value('entry');
+
+              final fill = exitPrice *
+                  (1 - direction * slip);
+
+              return exposure *
+                  (direction * (fill - entry) / entry -
+                      fee * fill / entry);
+            }
+
+            double get openPnl =>
+                position == null || !fresh
+                    ? 0
+                    : pnlFor(value('remaining'));
+
+            double get equity => balance + openPnl;
+
+            double get remainingRisk =>
+                dayStart * dailyLimit / 100 -
+                math.max(0.0, dayStart - equity);
+
+            @override
+            void initState() {
+              super.initState();
+
+              WidgetsBinding.instance.addObserver(this);
+
+              initialize();
+            }
+
+            Future<void> initialize() async {
+              try {
+                db = await openDatabase(
+                  '${await getDatabasesPath()}/pilot1.db',
+                  version: 1,
+                  onCreate: (database, version) async {
+                    await database.execute(
+                      'CREATE TABLE state '
+                      '(id INTEGER PRIMARY KEY, body TEXT NOT NULL)',
+                    );
+                  },
+                );
+
+                final rows = await db!.query('state');
+
+                if (rows.isNotEmpty) {
+                  final s = jsonDecode(
+                    rows.first['body'] as String,
+                  );
+
+                  balance = number(s['balance']);
+                  initial = number(s['initial']);
+                  dayStart = number(s['dayStart']);
+                  riskPercent = number(s['riskPercent']);
+                  dailyLimit = number(s['dailyLimit']);
+
+                  day = s['day'];
+                  maxTrades = s['maxTrades'];
+                  minimumScore = s['minimumScore'];
+                  tradesToday = s['tradesToday'];
+                  consecutiveLosses = s['losses'];
+                  cooldown = s['cooldown'];
+                  lastSignal = s['lastSignal'];
+                  locked = s['locked'];
+
+                  if (s['position'] != null) {
+                    position = Map<String, dynamic>.from(
+                      s['position'],
+                    );
+
+                    interrupted = true;
+                  }
+
+                  history = (s['history'] as List)
+                      .map((e) => Map<String, dynamic>.from(e))
+                      .toList();
+                }
+
+                if (!mounted) return;
+
+                setState(() {
+                  ready = true;
+                  message = 'Waiting for market data';
+                });
+
+                tick();
+
+                timer = Timer.periodic(
+                  const Duration(seconds: 1),
+                  (_) => tick(),
+                );
+              } catch (e) {
+                if (!mounted) return;
+
+                setState(() {
+                  storageFailed = true;
+                  message = 'Account storage error. Trading locked.';
+                });
+              }
+            }
+
+            void save() {
+              if (!ready || storageFailed) return;
+
+              final body = jsonEncode({
+                'balance': balance,
+                'initial': initial,
+                'dayStart': dayStart,
+                'riskPercent': riskPercent,
+                'dailyLimit': dailyLimit,
+                'day': day,
+                'maxTrades': maxTrades,
+                'minimumScore': minimumScore,
+                'tradesToday': tradesToday,
+                'losses': consecutiveLosses,
+                'cooldown': cooldown,
+                'lastSignal': lastSignal,
+                'locked': locked,
+                'position': position,
+                'history': history,
+              });
+
+              writes = writes.then((_) async {
+                await db!.insert(
+                  'state',
+                  {'id': 1, 'body': body},
+                  conflictAlgorithm: ConflictAlgorithm.replace,
+                );
+              }).catchError((Object e) {
+                storageFailed = true;
+                auto = false;
+
+                if (mounted) {
+                  setState(() {
+                    message = 'Database error. Entries disabled.';
+                  });
+                }
+              });
+            }
+
+            void updateDay() {
+              if (day == today) return;
+
+              day = today;
+              dayStart = equity;
+              tradesToday = 0;
+              consecutiveLosses = 0;
+              cooldown = 0;
+
+              save();
+            }
+
+            void tick() {
+              if (!mounted || !active || !ready) return;
+
+              if (position != null && quoteAge >= 8) {
+                interrupted = true;
+                auto = false;
+              }
+
+              if (!busy && (received == null || quoteAge >= 2)) {
+                fetchPrice();
+              }
+
+              if (!analyzing &&
+                  !analysisFresh &&
+                  now - lastAnalysisTry >= 15) {
+                loadAnalysis();
+              }
+
+              setState(() {});
+            }
+
+            Future<Map<String, dynamic>> get(
+              String path, [
+              Map<String, String>? query,
+            ]) async {
+              final response = await client.get(
+                Uri.https(
+                  'api.india.delta.exchange',
+                  path,
+                  query,
+                ),
+              ).timeout(const Duration(seconds: 6));
+
+              if (response.statusCode != 200) {
+                throw StateError('HTTP ${response.statusCode}');
+              }
+
+              final data = jsonDecode(response.body);
+
+              if (data['success'] != true) {
+                throw StateError('Exchange response error');
+              }
+
+              return Map<String, dynamic>.from(data);
+            }
+
+            Future<void> fetchPrice() async {
+              if (busy || !active) return;
+
+              busy = true;
+
+              final generation = requestGeneration;
+
+              final watch = Stopwatch()..start();
+
+              try {
+                final data = await get('/v2/tickers/ETHUSD');
+
+                watch.stop();
+
+                final q = data['result']['quotes'];
+
+                final b = number(q['best_bid']);
+                final a = number(q['best_ask']);
+
+                if (!b.isFinite ||
+                    !a.isFinite ||
+                    b <= 0 ||
+                    a < b ||
+                    watch.elapsedMilliseconds > 4000) {
+                  throw StateError('Delayed or invalid quote');
+                }
+
+                if (!mounted ||
+                    !active ||
+                    generation != requestGeneration) {
+                  return;
+                }
+
+                if (position != null && quoteAge >= 8) {
+                  interrupted = true;
+                  auto = false;
+                }
+
+                previous = fresh ? price : 0;
+
+                bid = b;
+                ask = a;
+                latency = watch.elapsedMilliseconds;
+                received = DateTime.now();
+                connected = true;
+
+                if (interrupted && position != null) {
+                  locked = true;
+                  auto = false;
+                  message = 'Monitoring gap: position marked '
+                      'unverified. Review and close manually.';
+                  save();
+                }
+
+                updateDay();
+
+                if (position != null) {
+                  if (locked && !interrupted) {
+                    finish('Emergency stop');
+                  } else if (!interrupted) {
+                    managePosition();
+                  }
+                } else {
+                  evaluateEntry();
+                }
+
+                if (mounted) setState(() {});
+              } catch (e) {
+                if (!mounted ||
+                    generation != requestGeneration) {
+                  return;
+                }
+
+                setState(() {
+                  connected = false;
+                  message = 'Quote unavailable. Entries blocked.';
+                });
+              } finally {
+                busy = false;
+              }
+            }
+
+            Future<List<Candle>> candles(
+              String resolution,
+              int seconds,
+            ) async {
+              final end = now;
+
+              final data = await get(
+                '/v2/history/candles',
+                {
+                  'symbol': 'ETHUSD',
+                  'resolution': resolution,
+                  'start': '${end - seconds * 450}',
+                  'end': '$end',
+                },
+              );
+
+              final unique = <int, Candle>{};
+
+              for (final item in data['result'] as List) {
+                final c = Candle(item);
+
+                if (c.time + seconds <= end) {
+                  unique[c.time] = c;
+                }
+              }
+
+              final list = unique.values.toList()
+                ..sort((a, b) => a.time.compareTo(b.time));
+
+              if (list.length < 250) {
+                throw StateError('Insufficient $resolution history');
+              }
+
+              for (int i = 1; i < list.length; i++) {
+                if (list[i].time - list[i - 1].time != seconds) {
+                  throw StateError('Missing $resolution candle');
+                }
+              }
+
+              if (list.last.time !=
+                  (end ~/ seconds - 1) * seconds) {
+                throw StateError('Delayed $resolution candles');
+              }
+
+              return list;
+            }
+
+            Future<void> loadAnalysis() async {
+              if (analyzing || !active) return;
+
+              analyzing = true;
+              lastAnalysisTry = now;
+
+              final generation = requestGeneration;
+
+              try {
+                final all = await Future.wait([
+                  candles('5m', 300),
+                  candles('15m', 900),
+                  candles('1h', 3600),
+                ]);
+
+                final result = Analysis(
+                  all[0],
+                  trend(all[1]),
+                  trend(all[2]),
+                  minimumScore,
+                );
+
+                if (!mounted ||
+                    !active ||
+                    generation != requestGeneration) {
+                  return;
+                }
+
+                setState(() {
+                  analysis = result;
+                  analysisError = '';
+                });
+              } catch (e) {
+                if (!mounted) return;
+
+                setState(() {
+                  analysisError = 'Analysis unavailable: $e';
+                });
+              } finally {
+                analyzing = false;
+              }
+            }
+
+            String? riskBlock() {
+              if (!ready || storageFailed) {
+                return 'Account storage unavailable';
+              }
+
+              if (locked) return 'Emergency lock active';
+              if (!fresh) return 'Waiting for fresh quote';
+              if (!analysisFresh) return 'Waiting for candle analysis';
+
+              if (position != null) {
+                return 'Position already open';
+              }
+
+              if (spread > 0.1) return 'Spread too wide';
+
+              if (latency > 1000) {
+                return 'Exchange response too slow';
+              }
+
+              if (balance <= 0 || remainingRisk <= 0) {
+                return 'Daily risk limit reached';
+              }
+
+              if (tradesToday >= maxTrades) {
+                return 'Maximum daily trades reached';
+              }
+
+              if (now < cooldown) {
+                return 'Loss cooldown active';
+              }
+
+              return null;
+            }
+
+            void evaluateEntry() {
+              if (!auto) return;
+
+              final block = riskBlock();
+
+              if (block != null) {
+                message = block;
+                return;
+              }
+
+              final a = analysis!;
+
+              if (a.candles.last.time <= lastSignal) {
+                return;
+              }
+
+              lastSignal = a.candles.last.time;
+
+              if (a.decision == 'HOLD') {
+                message = a.reason;
+                save();
+                return;
+              }
+
+              if (now - (lastSignal + 300) > 30) {
+                message = 'Entry window expired. Waiting for next candle.';
+                save();
+                return;
+              }
+
+              openTrade(a.decision == 'BUY' ? 1 : -1, true);
+              save();
+            }
+
+            void openTrade(int d, bool automatic) {
+              final block = riskBlock();
+
+              if (block != null) {
+                setState(() => message = block);
+                return;
+              }
+
+              final plan = TradePlan.calculate(
+                price: d == 1 ? ask : bid,
+                atr: analysis!.atr,
+                balance: balance,
+                riskPercent: riskPercent,
+                riskRemaining: remainingRisk,
+                direction: d,
+                fee: fee,
+                slip: slip,
+              );
+
+              if (plan == null || plan.rr < 2) {
+                setState(() {
+                  message = plan == null
+                      ? 'Position sizing rejected'
+                      : 'Net reward/risk '
+                        '${plan.rr.toStringAsFixed(2)} below 2';
+                });
+
+                return;
+              }
+
+              final entryFee = plan.exposure * fee;
+
+              balance -= entryFee;
+              tradesToday++;
+
+              lastSignal = analysis!.candles.last.time;
+
+              position = {
+                'side': d == 1 ? 'LONG' : 'SHORT',
+                'entry': plan.entry,
+                'stop': plan.entry - d * plan.distance,
+                't1': plan.entry + d * plan.distance,
+                't2': plan.entry + d * plan.distance * 3,
+                'original': plan.exposure,
+                'remaining': plan.exposure,
+                'risk': plan.risk,
+                'rr': plan.rr,
+                'partial': false,
+                'net': -entryFee,
+                'fees': entryFee,
+                'opened': now,
+                'score': d == 1
+                    ? analysis!.longScore
+                    : analysis!.shortScore,
+                'reason': automatic
+                    ? analysis!.reason
+                    : 'Manual paper entry',
+              };
+
+              message = '${position!['side']} paper position opened';
+
+              save();
+              setState(() {});
+            }
+
+            void managePosition() {
+              if (!fresh || position == null) return;
+
+              final d = direction;
+              final p = exitPrice;
+
+              if (remainingRisk <= 0) {
+                auto = false;
+                finish('Daily loss protection');
+                return;
+              }
+
+              if ((p - value('stop')) * d <= 0) {
+                finish('Stop-loss / trailing stop');
+                return;
+              }
+
+              if ((p - value('t2')) * d >= 0) {
+                finish('Final profit target');
+                return;
+              }
+
+              if (analysisFresh) {
+                final a = analysis!;
+
+                if ((d == 1 && a.shortScore >= 85) ||
+                    (d == -1 && a.longScore >= 85)) {
+                  finish('Strong opposite signal');
+                  return;
+                }
+
+                if ((d == 1 && a.crossDown) ||
+                    (d == -1 && a.crossUp)) {
+                  finish('EMA strategy invalidated');
+                  return;
+                }
+              }
+
+              if (position!['partial'] == false &&
+                  (p - value('t1')) * d >= 0) {
+                realize(value('original') * 0.25);
+
+                position!['partial'] = true;
+
+                final entry = value('entry');
+
+                final breakEven = entry *
+                    (1 + d * fee) /
+                    ((1 - d * fee) * (1 - d * slip));
+
+                position!['stop'] = breakEven;
+
+                message = '25% profit booked; breakeven activated';
+
+                save();
+              }
+
+              if (position!['partial'] == true &&
+                  analysisFresh) {
+                final candidate =
+                    p - d * analysis!.atr * 1.5;
+
+                if ((candidate - value('stop')) * d > 0) {
+                  position!['stop'] = candidate;
+                  save();
+                }
+              }
+            }
+
+            void realize(double amount) {
+              final realized = pnlFor(amount);
+
+              final fill =
+                  exitPrice * (1 - direction * slip);
+
+              final cost =
+                  amount * fill / value('entry') * fee;
+
+              balance += realized;
+
+              position!['remaining'] =
+                  value('remaining') - amount;
+
+              position!['net'] = value('net') + realized;
+              position!['fees'] = value('fees') + cost;
+            }
+
+            void finish(String reason) {
+              if (position == null || !fresh) return;
+
+              final exit =
+                  exitPrice * (1 - direction * slip);
+
+              realize(value('remaining'));
+
+              final net = value('net');
+
+              history.insert(0, {
+                ...position!,
+                'exit': exit,
+                'closed': now,
+                'exitReason': reason,
+                'unverified': interrupted,
+              });
+
+              if (net < 0) {
+                consecutiveLosses++;
+
+                if (consecutiveLosses >= 3) {
+                  cooldown = now + 1800;
+                  consecutiveLosses = 0;
+                }
+              } else {
+                consecutiveLosses = 0;
+              }
+
+              position = null;
+              interrupted = false;
+              lastSignal = closedCandle;
+
+              message = '$reason • ${money(net)}';
+
+              save();
+
+              if (mounted) setState(() {});
+            }
+
+            void emergency() {
+              auto = false;
+              locked = true;
+
+              if (position != null && fresh) {
+                finish(interrupted
+                    ? 'Emergency close after monitoring gap'
+                    : 'Emergency stop');
+              } else {
+                message = position == null
+                    ? 'Emergency stop activated'
+                    : 'Exit pending: fresh price required';
+              }
+
+              save();
+              setState(() {});
+            }
+
+            void startPause() {
+              if (auto) {
+                auto = false;
+                message = 'Paused. Existing position still monitored.';
+              } else {
+                final block = riskBlock();
+
+                if (block != null) {
+                  setState(() => message = block);
+                  return;
+                }
+
+                lastSignal = closedCandle;
+                auto = true;
+                message = 'Running. Waiting for next closed 5m candle.';
+              }
+
+              save();
+              setState(() {});
+            }
+
+            @override
+            void didChangeAppLifecycleState(
+              AppLifecycleState state,
+            ) {
+              if (state == AppLifecycleState.resumed) {
+                active = true;
+                connected = false;
+                received = null;
+                lastAnalysisTry = 0;
+                analysis = null;
+                tick();
+              } else if (
+                  state == AppLifecycleState.paused ||
+                  state == AppLifecycleState.detached ||
+                  state == AppLifecycleState.hidden) {
+                active = false;
+                requestGeneration++;
+                auto = false;
+                connected = false;
+
+                if (position != null) {
+                  interrupted = true;
+                  locked = true;
+                }
+
+                message = 'App suspended. Automatic entries paused.';
+                save();
+              }
+            }
+
+            @override
+            void dispose() {
+              timer?.cancel();
+              client.close();
+              WidgetsBinding.instance.removeObserver(this);
+              super.dispose();
+            }
+
+            Future<void> settings() async {
+              if (auto || position != null || storageFailed) {
+                setState(() {
+                  message = 'Pause bot and close position before settings.';
+                });
+                return;
+              }
+
+              final capital = TextEditingController(
+                text: initial.toStringAsFixed(0),
+              );
+
+              double risk = riskPercent;
+              double limit = dailyLimit;
+              int score = minimumScore;
+              int count = maxTrades;
+
+              final result = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => StatefulBuilder(
+                  builder: (ctx, update) => AlertDialog(
+                    title: const Text('Paper settings'),
+                    content: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextField(
+                            controller: capital,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Initial INR capital',
+                            ),
+                          ),
+
+                          const Text(
+                            'Changing capital requires a new account. '
+                            'Existing history is preserved by leaving '
+                            'this value unchanged.',
+                          ),
+
+                          Text('Risk: ${risk.toStringAsFixed(2)}%'),
+
+                          Slider(
+                            value: risk,
+                            min: 0.25,
+                            max: 2,
+                            divisions: 7,
+                            onChanged: (v) => update(() => risk = v),
+                          ),
+
+                          Text('Daily loss: ${limit.toStringAsFixed(1)}%'),
+
+                          Slider(
+                            value: limit,
+                            min: 1,
+                            max: 5,
+                            divisions: 8,
+                            onChanged: (v) => update(() => limit = v),
+                          ),
+
+                          Text('Minimum score: $score'),
+
+                          Slider(
+                            value: score.toDouble(),
+                            min: 65,
+                            max: 90,
+                            divisions: 5,
+                            onChanged: (v) =>
+                                update(() => score = v.round()),
+                          ),
+
+                          Text('Maximum trades: $count'),
+
+                          Slider(
+                            value: count.toDouble(),
+                            min: 1,
+                            max: 20,
+                            divisions: 19,
+                            onChanged: (v) =>
+                                update(() => count = v.round()),
+                          ),
+                        ],
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('Cancel'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('Save'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+
+              final amount = double.tryParse(capital.text);
+
+              capital.dispose();
+
+              if (!mounted || result != true) return;
+
+              if (amount == null ||
+                  !amount.isFinite ||
+                  amount < 100 ||
+                  amount > 100000000) {
+                setState(() => message = 'Invalid capital');
+                return;
+              }
+
+              if (amount != initial && history.isNotEmpty) {
+                setState(() {
+                  message = 'Capital change blocked: existing trade history.';
+                });
+                return;
+              }
+
+              setState(() {
+                if (amount != initial) {
+                  initial = amount;
+                  balance = amount;
+                  dayStart = amount;
+                }
+
+                riskPercent = risk;
+                dailyLimit = limit;
+                minimumScore = score;
+                maxTrades = count;
+
+                analysis = null;
+                lastAnalysisTry = 0;
+
+                message = 'Paper settings saved';
+              });
+
+              save();
+            }
+
+            Widget card(List<Widget> children) {
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                margin: const EdgeInsets.only(bottom: 14),
+                decoration: BoxDecoration(
+                  color: panel,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: children,
+                ),
+              );
+            }
+
+            Widget row(String label, String text, [Color? color]) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: const TextStyle(color: Colors.white60),
+                      ),
+                    ),
+                    Flexible(
+                      child: Text(
+                        text,
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          color: color ?? Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget button(
+              String text,
+              Color color,
+              VoidCallback? action,
+            ) {
+              return SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: FilledButton(
+                  onPressed: action,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: color,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                  ),
+                  child: FittedBox(
+                    child: Text(
+                      text,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            Widget scoreBar(String label, int score, Color color) {
+              return Column(
+                children: [
+                  row(label, '$score / 100', color),
+                  LinearProgressIndicator(
+                    value: score / 100,
+                    color: color,
+                    minHeight: 7,
+                    backgroundColor: Colors.white12,
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              );
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final a = analysisFresh ? analysis : null;
+
+              final closed = history
+                  .where((h) => h['unverified'] != true)
+                  .toList();
+
+              final wins = closed
+                  .where((h) => number(h['net']) > 0)
+                  .length;
+
+              final losses = closed
+                  .where((h) => number(h['net']) < 0)
+                  .length;
+
+              final decision = a?.decision ?? 'HOLD';
+
+              final priceColor = previous == 0
+                  ? Colors.white
+                  : price > previous
+                      ? green
+                      : price < previous
+                          ? red
+                          : Colors.white;
+
+              final arrow = previous == 0
+                  ? ''
+                  : price > previous
+                      ? '▲'
+                      : price < previous
+                          ? '▼'
+                          : '—';
+
+              final canEnter = riskBlock() == null && !auto;
+
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text(
+                    '⚡ ETH PILOT AI V1.0',
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  actions: [
+                    IconButton(
+                      onPressed: ready ? settings : null,
+                      icon: const Icon(Icons.settings),
+                    ),
+                  ],
+                  bottom: PreferredSize(
+                    preferredSize: const Size.fromHeight(53),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(15, 0, 15, 7),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.circle,
+                                size: 10,
+                                color: fresh ? green : red,
+                              ),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  fresh
+                                      ? 'ETH \$${price.toStringAsFixed(2)} $arrow'
+                                      : 'Waiting for price',
+                                  style: TextStyle(
+                                    color: priceColor,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                fresh ? '$latency ms' : 'OFFLINE',
+                                style: TextStyle(
+                                  color: !fresh || latency > 1000
+                                      ? red
+                                      : latency > 250
+                                          ? orange
+                                          : green,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            fresh
+                                ? 'Delta India • Received ${quoteAge}s ago'
+                                : 'Market data unavailable',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white60,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+                bottomNavigationBar: SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: button(
+                      'EMERGENCY STOP',
+                      const Color(0xFFBD173B),
+                      emergency,
+                    ),
+                  ),
+                ),
+
+                body: ListView(
+                  padding: const EdgeInsets.all(14),
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: button(
+                            'PAPER ACTIVE',
+                            const Color(0xFF008C67),
+                            () {},
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: button(
+                            '🔒 LIVE',
+                            const Color(0xFF693045),
+                            () {
+                              showDialog<void>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Paper edition'),
+                                  content: const Text(
+                                    'No exchange credentials or real '
+                                    'orders are supported by this APK.',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(ctx),
+                                      child: const Text('OK'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    card([
+                      const Text(
+                        'VIRTUAL CASH BALANCE',
+                        style: TextStyle(color: Colors.white60),
+                      ),
+                      FittedBox(
+                        child: Text(
+                          money(balance),
+                          style: const TextStyle(
+                            fontSize: 32,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      row(
+                        'Cash P&L',
+                        money(balance - initial),
+                        balance >= initial ? green : red,
+                      ),
+                      row(
+                        'Open P&L',
+                        !fresh && position != null
+                            ? 'Unavailable'
+                            : money(openPnl),
+                        openPnl >= 0 ? green : red,
+                      ),
+                      row(
+                        'Daily equity P&L',
+                        !fresh && position != null
+                            ? 'Unavailable'
+                            : money(equity - dayStart),
+                      ),
+                      row('Trades today', '$tradesToday / $maxTrades'),
+                    ]),
+
+                    card([
+                      row('ETH/USD', '5m • Closed candles'),
+                      if (fresh)
+                        row(
+                          'Bid / Ask',
+                          '${bid.toStringAsFixed(2)} / '
+                          '${ask.toStringAsFixed(2)}',
+                        ),
+                      if (fresh)
+                        row('Spread', '${spread.toStringAsFixed(4)}%'),
+                      if (a != null)
+                        SizedBox(
+                          height: 150,
+                          width: double.infinity,
+                          child: CustomPaint(
+                            painter: CandleChart(a.candles),
+                          ),
+                        )
+                      else
+                        const Text('Loading candlestick history...'),
+                    ]),
+
+                    card([
+                      const Center(
+                        child: Icon(
+                          Icons.smart_toy_outlined,
+                          size: 38,
+                          color: orange,
+                        ),
+                      ),
+                      const Center(child: Text('AI SETUP CANDIDATE')),
+                      Center(
+                        child: Text(
+                          decision,
+                          style: TextStyle(
+                            fontSize: 30,
+                            fontWeight: FontWeight.bold,
+                            color: decision == 'BUY'
+                                ? green
+                                : decision == 'SELL'
+                                    ? red
+                                    : orange,
+                          ),
+                        ),
+                      ),
+
+                      if (a != null) ...[
+                        scoreBar('LONG', a.longScore, green),
+                        scoreBar('SHORT', a.shortScore, red),
+                        Text(a.reason),
+                        const SizedBox(height: 10),
+
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          title: const Text('Technical indicators'),
+                          children: [
+                            row('EMA 9', a.e9.toStringAsFixed(2)),
+                            row('EMA 21', a.e21.toStringAsFixed(2)),
+                            row('EMA 50', a.e50.toStringAsFixed(2)),
+                            row('EMA 200', a.e200.toStringAsFixed(2)),
+                            row('RSI', a.rsi.toStringAsFixed(2)),
+                            row('MACD histogram', a.macd.toStringAsFixed(4)),
+                            row('ATR', a.atr.toStringAsFixed(3)),
+                            row('ADX', a.adx.toStringAsFixed(2)),
+                            row('+DI', a.plusDI.toStringAsFixed(2)),
+                            row('-DI', a.minusDI.toStringAsFixed(2)),
+                            row('VWAP', a.vwap.toStringAsFixed(2)),
+                            row(
+                              'Volume',
+                              '${a.volumeRatio.toStringAsFixed(2)}x',
+                            ),
+                            row('15m trend', a.trend15),
+                            row('1h trend', a.trend60),
+                            row('Sentiment', 'Unavailable'),
+                          ],
+                        ),
+                      ] else
+                        Text(
+                          analysisError.isEmpty
+                              ? 'Loading technical analysis...'
+                              : analysisError,
+                        ),
+
+                      const Divider(),
+                      row(
+                        'Automatic bot',
+                        auto ? 'RUNNING' : 'PAUSED',
+                        auto ? green : orange,
+                      ),
+                      row(
+                        'Next 5m close',
+                        '${300 - now % 300}s',
+                      ),
+                      Text(
+                        message,
+                        style: const TextStyle(
+                          color: Colors.amberAccent,
+                        ),
+                      ),
+                    ]),
+
+                    if (position != null)
+                      card([
+                        row('OPEN POSITION', position!['side']),
+                        row('Entry', value('entry').toStringAsFixed(2)),
+                        row('Stop-loss', value('stop').toStringAsFixed(2), red),
+                        row('Target 1', value('t1').toStringAsFixed(2), green),
+                        row('Target 2', value('t2').toStringAsFixed(2), green),
+                        row('Exposure', money(value('remaining'))),
+                        row('Planned initial risk', money(value('risk'))),
+                        row('Net R:R', value('rr').toStringAsFixed(2)),
+                        row('Fees paid', money(value('fees'))),
+                        row(
+                          'Partial profit',
+                          position!['partial'] ? 'BOOKED' : 'PENDING',
+                        ),
+                        if (interrupted)
+                          const Text(
+                            'Monitoring interrupted. Missed fills cannot '
+                            'be verified. This trade will be flagged.',
+                            style: TextStyle(color: orange),
+                          ),
+                        const SizedBox(height: 10),
+                        button(
+                          'CLOSE POSITION',
+                          const Color(0xFFC0364D),
+                          fresh ? () => finish('Manual close') : null,
+                        ),
+                      ]),
+
+                    if (locked && position == null)
+                      button(
+                        'UNLOCK PAPER TRADING',
+                        const Color(0xFF996412),
+                        storageFailed
+                            ? null
+                            : () {
+                                setState(() {
+                                  locked = false;
+                                  auto = false;
+                                  message = 'Unlocked. Bot still paused.';
+                                });
+                                save();
+                              },
+                      )
+                    else
+                      button(
+                        auto ? 'PAUSE AUTO BOT' : 'START AUTO BOT',
+                        auto
+                            ? const Color(0xFF9F6707)
+                            : const Color(0xFF008B69),
+                        ready && !locked && !storageFailed
+                            ? startPause
+                            : null,
+                      ),
+
+                    const SizedBox(height: 12),
+
+                    Row(
+                      children: [
+                        Expanded(
+                          child: button(
+                            'BUY / LONG',
+                            const Color(0xFF008B69),
+                            canEnter ? () => openTrade(1, false) : null,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: button(
+                            'SELL / SHORT',
+                            const Color(0xFFCD3450),
+                            canEnter ? () => openTrade(-1, false) : null,
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 15),
+
+                    card([
+                      const Text(
+                        'PERFORMANCE',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      row('Verified completed trades', '${closed.length}'),
+                      row('Wins', '$wins', green),
+                      row('Losses', '$losses', red),
+                      row(
+                        'Win rate',
+                        closed.isEmpty
+                            ? '--'
+                            : '${(100 * wins / closed.length).toStringAsFixed(1)}%',
+                      ),
+                      row(
+                        'Monitoring-gap trades',
+                        '${history.length - closed.length}',
+                      ),
+                      row(
+                        'Total recorded fees',
+                        money(history.fold<double>(
+                          0,
+                          (sum, h) => sum + number(h['fees']),
+                        )),
+                      ),
+                      row('Risk per trade', '$riskPercent%'),
+                      row('Minimum score', '$minimumScore / 100'),
+                      row('Daily loss limit', '$dailyLimit%'),
+                    ]),
+
+                    card([
+                      const Text(
+                        'TRADE HISTORY',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      if (history.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 10),
+                          child: Text('No completed trades yet.'),
+                        ),
+
+                      for (final h in history.take(100))
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          title: Text(
+                            '${h['side']} • ${money(number(h['net']))}',
+                            style: TextStyle(
+                              color: number(h['net']) >= 0
+                                  ? green
+                                  : red,
+                            ),
+                          ),
+                          subtitle: Text(
+                            h['unverified'] == true
+                                ? 'UNVERIFIED • Monitoring gap'
+                                : h['exitReason'],
+                          ),
+                          children: [
+                            row(
+                              'Entry',
+                              number(h['entry']).toStringAsFixed(2),
+                            ),
+                            row(
+                              'Exit',
+                              number(h['exit']).toStringAsFixed(2),
+                            ),
+                            row('Score', '${h['score']}'),
+                            row('Fees', money(number(h['fees']))),
+                            row(
+                              'Opened',
+                              DateFormat('dd MMM HH:mm:ss').format(
+                                DateTime.fromMillisecondsSinceEpoch(
+                                  (h['opened'] as int) * 1000,
+                                ),
+                              ),
+                            ),
+                            Text(h['reason']),
+                            const SizedBox(height: 8),
+                          ],
+                        ),
+                    ]),
+
+                    const Text(
+                      'ETH PILOT AI V1.0 PAPER RC\n'
+                      'Foreground simulation only. Estimated fees '
+                      'and slippage. No real orders or credentials.\n'
+                      'Keep the app open for continuous monitoring.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.white54,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+
+          class CandleChart extends CustomPainter {
+            final List<Candle> source;
+
+            CandleChart(this.source);
+
+            @override
+            void paint(Canvas canvas, Size size) {
+              final data = source.sublist(
+                math.max(0, source.length - 45),
+              );
+
+              if (data.isEmpty) return;
+
+              final high = data.map((c) => c.high).reduce(math.max);
+              final low = data.map((c) => c.low).reduce(math.min);
+
+              final range = math.max(0.000001, high - low);
+
+              final width = size.width / data.length;
+
+              double y(double value) =>
+                  6 + (high - value) / range * (size.height - 12);
+
+              final grid = Paint()
+                ..color = Colors.white10
+                ..strokeWidth = 1;
+
+              for (int i = 0; i <= 4; i++) {
+                final level = size.height * i / 4;
+
+                canvas.drawLine(
+                  Offset(0, level),
+                  Offset(size.width, level),
+                  grid,
+                );
+              }
+
+              for (int i = 0; i < data.length; i++) {
+                final c = data[i];
+
+                final x = (i + 0.5) * width;
+
+                final brush = Paint()
+                  ..color = c.close >= c.open
+                      ? const Color(0xFF00D39B)
+                      : const Color(0xFFFF526D)
+                  ..strokeWidth = 1;
+
+                canvas.drawLine(
+                  Offset(x, y(c.high)),
+                  Offset(x, y(c.low)),
+                  brush,
+                );
+
+                final top = math.min(y(c.open), y(c.close));
+                final bottom = math.max(y(c.open), y(c.close));
+
+                canvas.drawRect(
+                  Rect.fromLTRB(
+                    x - width * 0.32,
+                    top,
+                    x + width * 0.32,
+                    math.max(top + 1, bottom),
+                  ),
+                  brush,
+                );
+              }
+            }
+
+            @override
+            bool shouldRepaint(CandleChart oldDelegate) =>
+                oldDelegate.source != source;
+          }
+          DART
+
+      - name: Add basic engine tests
+        run: |
+          mkdir -p paper/test
+
+          cat > paper/test/engine_test.dart <<'DART'
+          import 'package:flutter_test/flutter_test.dart';
+          import '../lib/engine.dart';
+
+          void main() {
+            test('EMA constant price', () {
+              final values = List<double>.filled(300, 1500);
+              expect(ema(values, 9).last, closeTo(1500, 0.001));
+            });
+
+            test('Flat market cannot open a position', () {
+              final data = List<Candle>.generate(
+                400,
+                (i) => Candle({
+                  'time': 1700000100 + i * 300,
+                  'open': 1500,
+                  'high': 1500,
+                  'low': 1500,
+                  'close': 1500,
+                  'volume': 100,
+                }),
+              );
+
+              final a = Analysis(data, 'NEUTRAL', 'NEUTRAL', 80);
+
+              expect(a.decision, 'HOLD');
+              expect(a.rsi, 50);
+              expect(a.atr, 0);
+            });
+
+            test('Long and short plans respect risk limits', () {
+              for (final direction in [1, -1]) {
+                final plan = TradePlan.calculate(
+                  price: 1500,
+                  atr: 15,
+                  balance: 100000,
+                  riskPercent: 0.5,
+                  riskRemaining: 2000,
+                  direction: direction,
+                  fee: 0.0005,
+                  slip: 0.0002,
+                );
+
+                expect(plan, isNotNull);
+                expect(plan!.risk, lessThanOrEqualTo(500.001));
+                expect(plan.exposure, lessThanOrEqualTo(50000));
+                expect(plan.rr, greaterThan(0));
+              }
+            });
+
+            test('No available daily risk rejects trade', () {
+              final plan = TradePlan.calculate(
+                price: 1500,
+                atr: 15,
+                balance: 100000,
+                riskPercent: 0.5,
+                riskRemaining: 0,
+                direction: 1,
+                fee: 0.0005,
+                slip: 0.0002,
+              );
+
+              expect(plan, isNull);
+            });
+          }
+          DART
+
+      - name: Format and check code
+        working-directory: paper
+        run: |
+          dart format lib test
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run trading engine unit tests
+        working-directory: paper
+        run: flutter test
+
+      - name: Build Android testing APK
+        working-directory: paper
+        run: flutter build apk --debug
+
+      - name: Prepare APK download
+        run: |
+          mkdir -p output
+
+          cp paper/build/app/outputs/flutter-apk/app-debug.apk \
+            output/ETH-Pilot-AI-V1-Paper.apk
+
+          sha256sum output/ETH-Pilot-AI-V1-Paper.apk \
+            > output/SHA256.txt
+
+      - name: Upload Android APK
+        uses: 
