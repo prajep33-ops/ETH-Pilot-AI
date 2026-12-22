@@ -113,7 +113,7 @@ jobs:
             List positions = [];
             List tradeHistory = [];
 
-            // Manual Order State
+            // Manual Order Form State
             String selectedSymbol = "ETHUSD";
             double marginInput = 1000.0;
             int selectedLeverage = 5;
@@ -324,11 +324,11 @@ jobs:
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Text(
-                              "BTC: ${btcPrice > 0 ? '\$' + btcPrice.toStringAsFixed(2) : '--'}",
+                              btcPrice > 0 ? "BTC: \$" + btcPrice.toStringAsFixed(2) : "BTC: --",
                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                             ),
                             Text(
-                              "ETH: ${ethPrice > 0 ? '\$' + ethPrice.toStringAsFixed(2) : '--'}",
+                              ethPrice > 0 ? "ETH: \$" + ethPrice.toStringAsFixed(2) : "ETH: --",
                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                             ),
                           ],
@@ -449,7 +449,7 @@ jobs:
                                           controller: slController,
                                           keyboardType: TextInputType.number,
                                           decoration: const InputDecoration(
-                                            labelText: "Stop Loss ($)",
+                                            labelText: "Stop Loss (USD)",
                                             hintText: "Optional",
                                             isDense: true,
                                             border: OutlineInputBorder(),
@@ -462,7 +462,7 @@ jobs:
                                           controller: tpController,
                                           keyboardType: TextInputType.number,
                                           decoration: const InputDecoration(
-                                            labelText: "Take Profit ($)",
+                                            labelText: "Take Profit (USD)",
                                             hintText: "Optional",
                                             isDense: true,
                                             border: OutlineInputBorder(),
@@ -549,7 +549,7 @@ jobs:
                                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                             children: [
                                               Text(
-                                                "${pos['symbol']} • ${pos['side']} (${pos['leverage']}x)",
+                                                pos['symbol'].toString() + " • " + pos['side'].toString() + " (" + pos['leverage'].toString() + "x)",
                                                 style: TextStyle(
                                                   fontWeight: FontWeight.bold,
                                                   color: pos['side'] == 'LONG' ? green : red,
@@ -561,9 +561,9 @@ jobs:
                                               )
                                             ],
                                           ),
-                                          Text("Entry: \$${pos['entry_price']} | Margin: ${money((pos['margin'] as num).toDouble())}"),
-                                          if (pos['stop_loss'] != null) Text("SL: \$${pos['stop_loss']}"),
-                                          if (pos['take_profit'] != null) Text("TP: \$${pos['take_profit']}"),
+                                          Text("Entry: \$" + pos['entry_price'].toString() + " | Margin: " + money((pos['margin'] as num).toDouble())),
+                                          if (pos['stop_loss'] != null) Text("SL: \$" + pos['stop_loss'].toString()),
+                                          if (pos['take_profit'] != null) Text("TP: \$" + pos['take_profit'].toString()),
                                         ],
                                       ),
                                     );
@@ -589,7 +589,7 @@ jobs:
                                     child: Row(
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Text("${tr['symbol']} ${tr['side']} (${tr['reason']})", style: const TextStyle(fontSize: 12)),
+                                        Text(tr['symbol'].toString() + " " + tr['side'].toString() + " (" + tr['reason'].toString() + ")", style: const TextStyle(fontSize: 12)),
                                         Text(
                                           money((tr['net_pnl'] as num).toDouble()),
                                           style: TextStyle(
