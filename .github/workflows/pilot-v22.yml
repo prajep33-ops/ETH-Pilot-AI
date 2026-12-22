@@ -1,0 +1,552 @@
+name: ETH Pilot AI V2.2 5s Trial
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/pilot-v22.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create V2.2 Android Project
+        run: |
+          flutter create --platforms=android \
+            --org=com.ethpilot \
+            --project-name=eth_pilot_v22 pilot22
+
+          cd pilot22
+          flutter pub add http intl
+          rm -f test/widget_test.dart
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          s = s.replace(
+              "<application",
+              '<uses-permission android:name="android.permission.INTERNET"/>\n    <application',
+              1
+          )
+          s = s.replace(
+              'android:label="eth_pilot_v22"',
+              'android:label="ETH Pilot AI V2.2"'
+          )
+          p.write_text(s)
+          PY
+
+      - name: Create 5s Rapid Terminal
+        run: |
+          cd pilot22
+          cat > lib/main.dart <<'DART'
+          import 'dart:async';
+          import 'dart:convert';
+          package:flutter/material.dart';
+          import 'package:flutter/material.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:intl/intl.dart';
+
+          const bg = Color(0xff080f1d);
+          const panel = Color(0xff152034);
+          const green = Color(0xff00d6a0);
+          const red = Color(0xffff5577);
+          const amber = Color(0xffffb337);
+          const blue = Color(0xff3399ff);
+
+          String money(double v) => NumberFormat.currency(
+            locale: 'en_IN', symbol: '₹', decimalDigits: 2
+          ).format(v);
+
+          void main() {
+            runApp(MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(
+                brightness: Brightness.dark,
+                scaffoldBackgroundColor: bg,
+                colorScheme: ColorScheme.fromSeed(
+                  seedColor: green,
+                  brightness: Brightness.dark,
+                ),
+              ),
+              home: const RapidTerminal(),
+            ));
+          }
+
+          class RapidTerminal extends StatefulWidget {
+            const RapidTerminal({super.key});
+
+            @override
+            State<RapidTerminal> createState() => _RapidTerminalState();
+          }
+
+          class _RapidTerminalState extends State<RapidTerminal> {
+            String serverUrl = "https://eth-pilot-ai-production.up.railway.app";
+            final client = http.Client();
+            Timer? pollTimer;
+
+            bool serverOnline = false;
+            int pingMs = 0;
+            double paperBalance = 100000.0;
+            double btcPrice = 0.0;
+            double ethPrice = 0.0;
+            bool autoBotRunning = false;
+            bool emergencyLocked = false;
+            String decision5s = "WAITING";
+            List positions = [];
+            List tradeHistory = [];
+
+            // UI Mode: "5S_AUTO" or "MANUAL"
+            String selectedMode = "5S_AUTO";
+            String selectedTimeframe = "5s";
+            String manualSymbol = "ETHUSD";
+            double manualMargin = 1000.0;
+            int manualLeverage = 15;
+
+            @override
+            void initState() {
+              super.initState();
+              fetchState();
+              pollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) => fetchState());
+            }
+
+            @override
+            void dispose() {
+              pollTimer?.cancel();
+              client.close();
+              super.dispose();
+            }
+
+            Future<void> fetchState() async {
+              final watch = Stopwatch()..start();
+              try {
+                final resp = await client.get(Uri.parse("$serverUrl/api/state")).timeout(const Duration(seconds: 3));
+                watch.stop();
+                if (resp.statusCode == 200) {
+                  final data = jsonDecode(resp.body);
+                  if (!mounted) return;
+                  setState(() {
+                    serverOnline = true;
+                    pingMs = watch.elapsedMilliseconds;
+                    paperBalance = (data['paper_balance'] as num).toDouble();
+                    autoBotRunning = data['auto_bot_running'] ?? false;
+                    emergencyLocked = data['emergency_locked'] ?? false;
+                    decision5s = data['last_5s_decision'] ?? "WAITING";
+                    positions = data['positions'] ?? [];
+                    tradeHistory = data['trade_history'] ?? [];
+
+                    final mk = data['markets'] ?? {};
+                    if (mk['BTCUSD'] != null) btcPrice = (mk['BTCUSD']['price'] as num).toDouble();
+                    if (mk['ETHUSD'] != null) ethPrice = (mk['ETHUSD']['price'] as num).toDouble();
+                  });
+                  return;
+                }
+              } catch (_) {}
+              if (mounted) setState(() => serverOnline = false);
+            }
+
+            Future<void> toggle5sAuto() async {
+              try {
+                await client.post(Uri.parse("$serverUrl/api/automation/toggle"));
+                fetchState();
+              } catch (_) {}
+            }
+
+            Future<void> manualOrder(String side) async {
+              try {
+                await client.post(
+                  Uri.parse("$serverUrl/api/trade/manual"),
+                  headers: {"Content-Type": "application/json"},
+                  body: jsonEncode({
+                    "symbol": manualSymbol,
+                    "side": side,
+                    "margin_amount": manualMargin,
+                    "leverage": manualLeverage,
+                  }),
+                );
+                fetchState();
+              } catch (_) {}
+            }
+
+            Future<void> closePos(String id) async {
+              try {
+                await client.post(Uri.parse("$serverUrl/api/positions/close/$id"));
+                fetchState();
+              } catch (_) {}
+            }
+
+            Future<void> emergency() async {
+              try {
+                if (emergencyLocked) {
+                  await client.post(Uri.parse("$serverUrl/api/emergency/reset"));
+                } else {
+                  await client.post(Uri.parse("$serverUrl/api/emergency"));
+                }
+                fetchState();
+              } catch (_) {}
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(
+                  backgroundColor: panel,
+                  title: const Text("⚡ ETH PILOT AI V2.2 (5s RAPID)", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  actions: [
+                    IconButton(
+                      icon: const Icon(Icons.refresh),
+                      onPressed: fetchState,
+                    )
+                  ],
+                ),
+                body: SafeArea(
+                  child: Column(
+                    children: [
+                      // Status Bar
+                      Container(
+                        color: panel,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        child: Row(
+                          children: [
+                            Icon(Icons.circle, size: 9, color: serverOnline ? green : red),
+                            const SizedBox(width: 6),
+                            Text(
+                              serverOnline ? "CLOUD 24/7 ONLINE ($pingMs ms)" : "CONNECTING...",
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: serverOnline ? green : amber),
+                            ),
+                            const Spacer(),
+                            const Text("PAPER • MAX 25x", style: TextStyle(color: amber, fontSize: 11, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+
+                      // Tickers
+                      Container(
+                        color: const Color(0xff0d1726),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text("BTC: ${btcPrice > 0 ? '\$' + btcPrice.toStringAsFixed(2) : '--'}", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                            Text("ETH: ${ethPrice > 0 ? '\$' + ethPrice.toStringAsFixed(2) : '--'}", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                          ],
+                        ),
+                      ),
+
+                      // Timeframe Switcher
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: ["5s", "15s", "30s", "1m", "5m"].map((tf) => Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: ChoiceChip(
+                              label: Text(tf, style: const TextStyle(fontSize: 11)),
+                              selected: selectedTimeframe == tf,
+                              onSelected: (_) => setState(() => selectedTimeframe = tf),
+                            ),
+                          )).toList(),
+                        ),
+                      ),
+
+                      Expanded(
+                        child: ListView(
+                          padding: const EdgeInsets.all(12),
+                          children: [
+                            // Balance Card
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14)),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text("VIRTUAL MARGIN", style: TextStyle(color: Colors.white54, fontSize: 11)),
+                                      Text(money(paperBalance), style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: green)),
+                                    ],
+                                  ),
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      const Text("AUTO LEVERAGE", style: TextStyle(color: Colors.white54, fontSize: 11)),
+                                      const Text("Up to 25x", style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: amber)),
+                                    ],
+                                  )
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+
+                            // Mode Selector: 5S AUTO vs MANUAL
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: ChoiceChip(
+                                    label: const Center(child: Text("⚡ 5s FULL AUTO TRIAL")),
+                                    selected: selectedMode == "5S_AUTO",
+                                    onSelected: (_) => setState(() => selectedMode = "5S_AUTO"),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: ChoiceChip(
+                                    label: const Center(child: Text("DIRECT MANUAL")),
+                                    selected: selectedMode == "MANUAL",
+                                    onSelected: (_) => setState(() => selectedMode = "MANUAL"),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+
+                            if (selectedMode == "5S_AUTO") ...[
+                              // 5s Autonomous Engine Controller Card
+                              Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  color: panel,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(color: autoBotRunning ? green.withOpacity(0.5) : Colors.white12),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(Icons.smart_toy, color: autoBotRunning ? green : Colors.white38),
+                                        const SizedBox(width: 8),
+                                        const Text("5-SECOND AUTONOMOUS BOT", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      "Engine Status: $decision5s",
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: autoBotRunning ? amber : Colors.white38),
+                                    ),
+                                    const SizedBox(height: 14),
+                                    SizedBox(
+                                      width: double.infinity,
+                                      child: FilledButton.icon(
+                                        icon: Icon(autoBotRunning ? Icons.pause : Icons.play_arrow),
+                                        label: Text(
+                                          autoBotRunning ? "PAUSE 5s AUTO BOT" : "START 5s AUTO TRIAL",
+                                          style: const TextStyle(fontWeight: FontWeight.bold),
+                                        ),
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: autoBotRunning ? Colors.orange.shade800 : green,
+                                          foregroundColor: Colors.black,
+                                          padding: const EdgeInsets.symmetric(vertical: 14),
+                                        ),
+                                        onPressed: serverOnline && !emergencyLocked ? toggle5sAuto : null,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ] else ...[
+                              // Direct Manual Controls
+                              Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14)),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text("DIRECT MANUAL ORDER", style: TextStyle(fontWeight: FontWeight.bold)),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: ["ETHUSD", "BTCUSD"].map((s) => Padding(
+                                        padding: const EdgeInsets.only(right: 8),
+                                        child: ChoiceChip(
+                                          label: Text(s),
+                                          selected: manualSymbol == s,
+                                          onSelected: (_) => setState(() => manualSymbol = s),
+                                        ),
+                                      )).toList(),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        const Text("Leverage:", style: TextStyle(fontSize: 12)),
+                                        Text("${manualLeverage}x", style: const TextStyle(color: amber, fontWeight: FontWeight.bold)),
+                                      ],
+                                    ),
+                                    Slider(
+                                      value: manualLeverage.toDouble(),
+                                      min: 1, max: 25, divisions: 24,
+                                      onChanged: (v) => setState(() => manualLeverage = v.round()),
+                                    ),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: FilledButton(
+                                            style: FilledButton.styleFrom(backgroundColor: green, foregroundColor: Colors.black),
+                                            onPressed: serverOnline ? () => manualOrder("BUY") : null,
+                                            child: const Text("BUY / LONG"),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: FilledButton(
+                                            style: FilledButton.styleFrom(backgroundColor: red),
+                                            onPressed: serverOnline ? () => manualOrder("SELL") : null,
+                                            child: const Text("SELL / SHORT"),
+                                          ),
+                                        ),
+                                      ],
+                                    )
+                                  ],
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 10),
+
+                            // Active Positions List
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14)),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Text("ACTIVE POSITIONS", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                                      Text("${positions.length} Active", style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  if (positions.isEmpty)
+                                    const Padding(
+                                      padding: EdgeInsets.symmetric(vertical: 8),
+                                      child: Text("No open trades right now.", style: TextStyle(color: Colors.white30, fontSize: 12)),
+                                    ),
+                                  ...positions.map((p) => Container(
+                                    margin: const EdgeInsets.only(top: 8),
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(color: const Color(0xff09121f), borderRadius: BorderRadius.circular(10)),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              "${p['symbol']} • ${p['side']} (${p['leverage']}x)",
+                                              style: TextStyle(fontWeight: FontWeight.bold, color: p['side'] == 'LONG' ? green : red),
+                                            ),
+                                            Text("Entry: \$${p['entry_price']} | SL: \$${p['stop_loss'] ?? '--'}", style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                                          ],
+                                        ),
+                                        IconButton(
+                                          icon: const Icon(Icons.close, color: red, size: 20),
+                                          onPressed: () => closePos(p['id']),
+                                        )
+                                      ],
+                                    ),
+                                  )),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+
+                            // Trade History
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14)),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text("5s TRIAL TRADE HISTORY", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                                  const SizedBox(height: 6),
+                                  if (tradeHistory.isEmpty)
+                                    const Text("No trades closed yet.", style: TextStyle(color: Colors.white30, fontSize: 12)),
+                                  ...tradeHistory.map((tr) => Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 3),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text("${tr['symbol']} ${tr['side']} (${tr['reason']})", style: const TextStyle(fontSize: 11)),
+                                        Text(
+                                          money((tr['net_pnl'] as num).toDouble()),
+                                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: (tr['net_pnl'] as num) >= 0 ? green : red),
+                                        ),
+                                      ],
+                                    ),
+                                  )),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      // Emergency Stop
+                      Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: emergencyLocked ? amber : red,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                            ),
+                            onPressed: serverOnline ? emergency : null,
+                            child: Text(emergencyLocked ? "RESET EMERGENCY" : "🛑 EMERGENCY STOP", style: const TextStyle(fontWeight: FontWeight.bold)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+          DART
+
+      - name: Format & Verify
+        run: |
+          cd pilot22
+          dart format lib
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build V2.2 APK
+        run: |
+          cd pilot22
+          flutter build apk --debug \
+            --build-name=2.2.0 \
+            --build-number=22
+
+          mkdir -p ../output
+          cp build/app/outputs/flutter-apk/app-debug.apk \
+            ../output/ETH-Pilot-AI-V2.2-5sTrial.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-AI-V2.2-APK
+          path: output/
+          retention-days: 30
