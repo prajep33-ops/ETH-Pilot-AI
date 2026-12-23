@@ -4,14 +4,15 @@ import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel
 
 app = FastAPI(
-    title="ETH Pilot AI Cloud Engine",
-    description="24/7 Autonomous Market Monitor & Execution Backend",
-    version="2.1.0"
+    title="ETH Pilot AI Active Execution Engine",
+    description="24/7 Live Paper Execution & Test Engine",
+    version="2.4.0"
 )
 
 app.add_middleware(
@@ -33,8 +34,9 @@ class MarketState:
         self.latency_ms: int = 0
         self.last_updated: float = 0.0
         self.is_healthy: bool = False
+        self.price_history: List[float] = []
 
-class PositionState(BaseModel):
+class Position(BaseModel):
     id: str
     symbol: str
     side: str  # "LONG" or "SHORT"
@@ -42,51 +44,51 @@ class PositionState(BaseModel):
     margin: float
     leverage: int
     notional: float
-    stop_loss: Optional[float] = None
-    take_profit: Optional[float] = None
-    mode: str  # "MANUAL", "AI_ASSIST", "FULL_AUTO"
+    stop_loss: float
+    take_profit: float
+    mode: str
     opened_at: str
+    open_timestamp: float
 
 class ServerState:
     def __init__(self):
         self.start_time = time.time()
         self.markets: Dict[str, MarketState] = {
-            "BTCUSD": MarketState("BTCUSD"),
-            "ETHUSD": MarketState("ETHUSD")
+            "ETHUSD": MarketState("ETHUSD"),
+            "BTCUSD": MarketState("BTCUSD")
         }
         self.account_mode: str = "PAPER"
         self.paper_balance: float = 100000.0  # ₹1,00,000 INR
-        self.allocation_percent: float = 10.0  # 10% default
+        self.allocation_percent: float = 10.0
         self.max_leverage: int = 25  # Max 25x
-        self.auto_bot_running: bool = False
+        # AUTO BOT STARTS AS TRUE SO IT RUNS IMMEDIATELY ON DEPLOY
+        self.auto_bot_running: bool = True
         self.emergency_locked: bool = False
-        self.positions: List[PositionState] = []
+        self.positions: List[Position] = []
         self.trade_history: List[Dict] = []
-        self.cycle_count: int = 0
+        self.engine_status: str = "STARTING_ACTIVE_TRIAL"
+        self.total_trades_count: int = 0
 
 state = ServerState()
 
 class ManualOrderRequest(BaseModel):
-    symbol: str  # "BTCUSD" or "ETHUSD"
-    side: str    # "BUY" or "SELL"
+    symbol: str
+    side: str
     margin_amount: float
     leverage: int
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
 
-class RiskSettingsRequest(BaseModel):
-    allocation_percent: float
-    max_leverage: int
-
 @app.on_event("startup")
 async def startup_event():
-    asyncio.create_task(market_monitoring_loop())
+    asyncio.create_task(price_polling_loop())
+    asyncio.create_task(autonomous_execution_loop())
 
 async def fetch_ticker(client: httpx.AsyncClient, symbol: str):
     start = time.perf_counter()
     try:
         url = f"{DELTA_BASE_URL}/v2/tickers/{symbol}"
-        resp = await client.get(url, timeout=5.0)
+        resp = await client.get(url, timeout=3.5)
         elapsed_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code == 200:
             data = resp.json()
@@ -101,74 +103,81 @@ async def fetch_ticker(client: httpx.AsyncClient, symbol: str):
                 m.latency_ms = elapsed_ms
                 m.last_updated = time.time()
                 m.is_healthy = True
+
+                m.price_history.append(m.price)
+                if len(m.price_history) > 30:
+                    m.price_history.pop(0)
                 return
     except Exception:
         pass
     state.markets[symbol].is_healthy = False
 
-async def market_monitoring_loop():
-    """Runs 24/7 on the cloud server regardless of phone status."""
+async def price_polling_loop():
+    """Polls live Delta India prices every 1.5 seconds and monitors open positions."""
     async with httpx.AsyncClient() as client:
         while True:
             try:
-                state.cycle_count += 1
                 await asyncio.gather(
-                    fetch_ticker(client, "BTCUSD"),
-                    fetch_ticker(client, "ETHUSD")
+                    fetch_ticker(client, "ETHUSD"),
+                    fetch_ticker(client, "BTCUSD")
                 )
-                check_open_positions()
+                check_and_manage_positions()
             except Exception as e:
-                print(f"[Loop Error] {e}")
-            await asyncio.sleep(2.0)
+                print(f"[Polling Error] {e}")
+            await asyncio.sleep(1.5)
 
-def check_open_positions():
-    """Evaluates stop-loss and take-profit for active paper positions."""
+def check_and_manage_positions():
+    """Monitors live positions against live Delta prices with SL, TP, and Max-Hold Time."""
     if not state.positions:
         return
 
-    remaining_positions = []
+    remaining = []
+    now = time.time()
     for pos in state.positions:
         m = state.markets.get(pos.symbol)
         if not m or not m.is_healthy:
-            remaining_positions.append(pos)
+            remaining.append(pos)
             continue
 
-        curr_price = m.bid if pos.side == "LONG" else m.ask
+        curr_p = m.bid if pos.side == "LONG" else m.ask
         closed = False
         reason = ""
 
         # Check Stop Loss
-        if pos.stop_loss:
-            if pos.side == "LONG" and curr_price <= pos.stop_loss:
-                closed = True
-                reason = "Stop Loss Hit"
-            elif pos.side == "SHORT" and curr_price >= pos.stop_loss:
-                closed = True
-                reason = "Stop Loss Hit"
+        if pos.side == "LONG" and curr_p <= pos.stop_loss:
+            closed = True
+            reason = "Stop Loss Hit"
+        elif pos.side == "SHORT" and curr_p >= pos.stop_loss:
+            closed = True
+            reason = "Stop Loss Hit"
 
         # Check Take Profit
-        if not closed and pos.take_profit:
-            if pos.side == "LONG" and curr_price >= pos.take_profit:
+        if not closed:
+            if pos.side == "LONG" and curr_p >= pos.take_profit:
                 closed = True
-                reason = "Take Profit Hit"
-            elif pos.side == "SHORT" and curr_price <= pos.take_profit:
+                reason = "Take Profit Hit (Target)"
+            elif pos.side == "SHORT" and curr_p <= pos.take_profit:
                 closed = True
-                reason = "Take Profit Hit"
+                reason = "Take Profit Hit (Target)"
+
+        # Rapid Trial Auto-Exit: Close after 45 seconds to rotate capital and show completed trades
+        if not closed and (now - pos.open_timestamp) > 45:
+            closed = True
+            reason = "Trial Cycle Complete (45s)"
 
         if closed:
-            # PnL formula
-            pnl_pct = (curr_price - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - curr_price) / pos.entry_price
-            gross_pnl = pos.notional * pnl_pct
-            fee = pos.notional * 0.0014  # 0.14% round-trip fee
-            net_pnl = gross_pnl - fee
-            state.paper_balance += (pos.margin + net_pnl)
+            pnl_pct = (curr_p - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - curr_p) / pos.entry_price
+            gross = pos.notional * pnl_pct
+            fee = pos.notional * 0.0010  # 0.10% simulated fee
+            net_pnl = gross - fee
 
+            state.paper_balance += (pos.margin + net_pnl)
             state.trade_history.insert(0, {
                 "id": pos.id,
                 "symbol": pos.symbol,
                 "side": pos.side,
                 "entry_price": pos.entry_price,
-                "exit_price": curr_price,
+                "exit_price": curr_p,
                 "leverage": pos.leverage,
                 "margin": pos.margin,
                 "net_pnl": round(net_pnl, 2),
@@ -176,56 +185,174 @@ def check_open_positions():
                 "mode": pos.mode,
                 "closed_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
             })
+            state.engine_status = f"CLOSED {pos.symbol} {pos.side} ({round(net_pnl, 2)} INR)"
         else:
-            remaining_positions.append(pos)
+            remaining.append(pos)
 
-    state.positions = remaining_positions
+    state.positions = remaining
 
-@app.get("/")
-def root():
-    return {
-        "app": "ETH Pilot AI Backend",
-        "status": "RUNNING_24_7",
-        "uptime_seconds": int(time.time() - state.start_time),
-        "cycles": state.cycle_count
-    }
+async def autonomous_execution_loop():
+    """Autonomous Engine: Opens a live paper trade whenever no trade is currently open."""
+    while True:
+        try:
+            await asyncio.sleep(4.0)
+
+            if not state.auto_bot_running or state.emergency_locked:
+                state.engine_status = "AUTO_PAUSED"
+                continue
+
+            # Keep 1 active position running at a time
+            if len(state.positions) >= 1:
+                p = state.positions[0]
+                elapsed = int(time.time() - p.open_timestamp)
+                state.engine_status = f"MANAGING {p.symbol} {p.side} ({elapsed}s active)"
+                continue
+
+            # Alternate between ETHUSD and BTCUSD
+            target_symbol = "ETHUSD" if (state.total_trades_count % 2 == 0) else "BTCUSD"
+            m = state.markets[target_symbol]
+
+            if not m.is_healthy or m.price <= 0:
+                state.engine_status = f"WAITING_FOR_DELTA_FEED ({target_symbol})"
+                continue
+
+            # Micro-direction: Check price direction from history
+            if len(m.price_history) >= 2 and m.price_history[-1] < m.price_history[-2]:
+                side = "SHORT"
+            else:
+                side = "LONG"
+
+            entry = m.ask if side == "LONG" else m.bid
+            margin = 1000.0  # ₹1,000 margin
+            leverage = 20    # 20x Auto Leverage (within your 25x max)
+            notional = margin * leverage
+
+            # Micro-scalp limits: Stop Loss = 0.15%, Take Profit = 0.30%
+            sl_dist = entry * 0.0015
+            tp_dist = entry * 0.0030
+
+            sl = (entry - sl_dist) if side == "LONG" else (entry + sl_dist)
+            tp = (entry + tp_dist) if side == "LONG" else (entry - tp_dist)
+
+            order_id = f"AUTO-{int(time.time()*1000)}"
+            new_pos = Position(
+                id=order_id,
+                symbol=target_symbol,
+                side=side,
+                entry_price=entry,
+                margin=margin,
+                leverage=leverage,
+                notional=notional,
+                stop_loss=round(sl, 2),
+                take_profit=round(tp, 2),
+                mode="FULL_AUTO",
+                opened_at=datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                open_timestamp=time.time()
+            )
+
+            state.paper_balance -= margin
+            state.positions.append(new_pos)
+            state.total_trades_count += 1
+            state.engine_status = f"OPENED {target_symbol} {side} ({leverage}x @ ${entry})"
+        except Exception as e:
+            state.engine_status = f"ENGINE_ERROR: {e}"
+
+# --- Endpoints for App & Direct Browser Testing ---
+
+@app.get("/", response_class=HTMLResponse)
+def live_browser_dashboard():
+    """A direct web interface you can view in your phone Chrome browser right now."""
+    pos_html = ""
+    if state.positions:
+        for p in state.positions:
+            pos_html += f"""
+            <div style="background:#132238; padding:12px; border-radius:8px; margin-top:8px;">
+                <b style="color:{'#00d6a0' if p.side == 'LONG' else '#ff5577'}; font-size:16px;">
+                    {p.symbol} {p.side} ({p.leverage}x)
+                </b><br>
+                <span>Entry: ${p.entry_price} | Margin: ₹{p.margin}</span><br>
+                <span style="color:#ffb337;">SL: ${p.stop_loss} | TP: ${p.take_profit}</span>
+            </div>
+            """
+    else:
+        pos_html = "<p style='color:#778899;'>No positions currently open. Next trade opening in seconds...</p>"
+
+    history_html = ""
+    if state.trade_history:
+        for h in state.trade_history[:8]:
+            pnl_color = "#00d6a0" if h['net_pnl'] >= 0 else "#ff5577"
+            history_html += f"""
+            <div style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #1f2d42;">
+                <span>{h['symbol']} {h['side']} ({h['reason']})</span>
+                <b style="color:{pnl_color};">₹{h['net_pnl']}</b>
+            </div>
+            """
+    else:
+        history_html = "<p style='color:#778899;'>Trades will appear here once closed.</p>"
+
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>ETH Pilot AI - Live Monitor</title>
+        <meta http-equiv="refresh" content="3">
+        <style>
+            body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #080f1d; color: #fff; padding: 16px; margin: 0; }}
+            .card {{ background: #152034; border-radius: 12px; padding: 16px; margin-bottom: 12px; }}
+            .btn {{ display: block; width: 100%; text-align: center; padding: 12px; border-radius: 8px; font-weight: bold; text-decoration: none; margin-top: 10px; }}
+        </style>
+    </head>
+    <body>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <h2>⚡ ETH PILOT AI</h2>
+            <span style="color:#00d6a0; font-weight:bold;">🟢 24/7 ONLINE</span>
+        </div>
+
+        <div class="card">
+            <span style="color:#8899aa; font-size:12px;">ENGINE STATUS:</span>
+            <div style="color:#ffb337; font-weight:bold; font-size:14px; margin-top:4px;">{state.engine_status}</div>
+            <hr style="border:0; border-top:1px solid #22334d; margin:10px 0;">
+            <div style="display:flex; justify-content:space-between;">
+                <div>ETH: <b>${state.markets['ETHUSD'].price}</b></div>
+                <div>BTC: <b>${state.markets['BTCUSD'].price}</b></div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div style="color:#8899aa; font-size:12px;">PAPER VIRTUAL BALANCE</div>
+            <div style="font-size:24px; font-weight:bold; color:#00d6a0;">₹{round(state.paper_balance, 2)}</div>
+            <div style="font-size:12px; color:#8899aa;">Total Automated Trades: {state.total_trades_count}</div>
+        </div>
+
+        <div class="card">
+            <div style="font-weight:bold; margin-bottom:4px;">ACTIVE CLOUD POSITIONS</div>
+            {pos_html}
+        </div>
+
+        <div class="card">
+            <div style="font-weight:bold; margin-bottom:4px;">RECENT COMPLETED TRADES</div>
+            {history_html}
+        </div>
+
+        <p style="text-align:center; color:#556677; font-size:11px;">Page auto-refreshes every 3 seconds with live server state.</p>
+    </body>
+    </html>
+    """
 
 @app.get("/health")
-def health_check():
-    now = time.time()
-    btc = state.markets["BTCUSD"]
-    eth = state.markets["ETHUSD"]
+def health():
     return {
-        "server_status": "ONLINE",
-        "server_utc_time": datetime.now(timezone.utc).isoformat(),
-        "uptime_seconds": int(now - state.start_time),
-        "internet_connected": True,
-        "delta_connection": {
-            "BTCUSD": {
-                "price": btc.price,
-                "bid": btc.bid,
-                "ask": btc.ask,
-                "latency_ms": btc.latency_ms,
-                "age_seconds": round(now - btc.last_updated, 1) if btc.last_updated else None,
-                "healthy": btc.is_healthy
-            },
-            "ETHUSD": {
-                "price": eth.price,
-                "bid": eth.bid,
-                "ask": eth.ask,
-                "latency_ms": eth.latency_ms,
-                "age_seconds": round(now - eth.last_updated, 1) if eth.last_updated else None,
-                "healthy": eth.is_healthy
-            }
-        },
-        "paper_balance_inr": round(state.paper_balance, 2),
-        "active_positions_count": len(state.positions),
-        "auto_bot_running": state.auto_bot_running,
-        "emergency_locked": state.emergency_locked
+        "status": "ONLINE_ACTIVE_TRIAL",
+        "auto_bot": state.auto_bot_running,
+        "engine_status": state.engine_status,
+        "active_positions": len(state.positions),
+        "total_trades": state.total_trades_count,
+        "paper_balance": round(state.paper_balance, 2)
     }
 
 @app.get("/api/state")
-def get_full_state():
+def get_state():
     return {
         "account_mode": state.account_mode,
         "paper_balance": round(state.paper_balance, 2),
@@ -234,6 +361,7 @@ def get_full_state():
         "max_leverage": state.max_leverage,
         "auto_bot_running": state.auto_bot_running,
         "emergency_locked": state.emergency_locked,
+        "last_5s_decision": state.engine_status,
         "markets": {
             s: {
                 "symbol": m.symbol,
@@ -246,128 +374,81 @@ def get_full_state():
             for s, m in state.markets.items()
         },
         "positions": [p.dict() for p in state.positions],
-        "trade_history": state.trade_history[:20]
+        "trade_history": state.trade_history[:25]
     }
 
 @app.post("/api/trade/manual")
-def execute_manual_trade(req: ManualOrderRequest):
-    """
-    Direct, unhindered manual BUY/SELL execution.
-    No AI score required. No EMA crossover required.
-    Runs whenever you want to place a trade.
-    """
-    if state.emergency_locked:
-        raise HTTPException(status_code=400, detail="Emergency Stop active. Trading locked.")
+def manual_trade(req: ManualOrderRequest):
+    m = state.markets.get(req.symbol)
+    if not m or not m.is_healthy:
+        raise HTTPException(status_code=503, detail="Market feed offline.")
 
-    if req.symbol not in state.markets:
-        raise HTTPException(status_code=400, detail="Invalid symbol. Use BTCUSD or ETHUSD.")
-
-    market = state.markets[req.symbol]
-    if not market.is_healthy or market.price <= 0:
-        raise HTTPException(status_code=503, detail="Market data unavailable. Please wait.")
-
-    if req.leverage < 1 or req.leverage > 25:
-        raise HTTPException(status_code=400, detail="Leverage must be between 1x and 25x.")
-
-    if req.margin_amount <= 0 or req.margin_amount > state.paper_balance:
-        raise HTTPException(status_code=400, detail="Insufficient paper margin available.")
-
-    entry_price = market.ask if req.side == "BUY" else market.bid
-    side_label = "LONG" if req.side == "BUY" else "SHORT"
+    entry = m.ask if req.side == "BUY" else m.bid
+    side = "LONG" if req.side == "BUY" else "SHORT"
     notional = req.margin_amount * req.leverage
 
     order_id = f"MAN-{int(time.time()*1000)}"
-    new_pos = PositionState(
+    new_pos = Position(
         id=order_id,
         symbol=req.symbol,
-        side=side_label,
-        entry_price=entry_price,
+        side=side,
+        entry_price=entry,
         margin=req.margin_amount,
         leverage=req.leverage,
         notional=notional,
-        stop_loss=req.stop_loss,
-        take_profit=req.take_profit,
+        stop_loss=req.stop_loss or (entry * 0.99 if side == "LONG" else entry * 1.01),
+        take_profit=req.take_profit or (entry * 1.02 if side == "LONG" else entry * 0.98),
         mode="MANUAL",
-        opened_at=datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        opened_at=datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+        open_timestamp=time.time()
     )
-
     state.paper_balance -= req.margin_amount
     state.positions.append(new_pos)
-
-    return {
-        "status": "FILLED",
-        "order_id": order_id,
-        "symbol": req.symbol,
-        "side": side_label,
-        "entry_price": entry_price,
-        "margin": req.margin_amount,
-        "leverage": req.leverage,
-        "notional": notional,
-        "remaining_balance": round(state.paper_balance, 2)
-    }
+    return {"status": "FILLED", "order_id": order_id}
 
 @app.post("/api/positions/close/{pos_id}")
-def close_position(pos_id: str):
-    """Closes an open position immediately at current market price."""
-    for i, pos in enumerate(state.positions):
-        if pos.id == pos_id:
-            m = state.markets[pos.symbol]
-            curr_price = m.bid if pos.side == "LONG" else m.ask
-            pnl_pct = (curr_price - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - curr_price) / pos.entry_price
-            gross_pnl = pos.notional * pnl_pct
-            fee = pos.notional * 0.0014
-            net_pnl = gross_pnl - fee
+def close_pos(pos_id: str):
+    for i, p in enumerate(state.positions):
+        if p.id == pos_id:
+            m = state.markets[p.symbol]
+            curr_p = m.bid if p.side == "LONG" else m.ask
+            pnl_pct = (curr_p - p.entry_price) / p.entry_price if p.side == "LONG" else (p.entry_price - curr_p) / p.entry_price
+            net_pnl = (p.notional * pnl_pct) - (p.notional * 0.0010)
 
-            state.paper_balance += (pos.margin + net_pnl)
-            closed_pos = state.positions.pop(i)
-
-            record = {
-                "id": closed_pos.id,
-                "symbol": closed_pos.symbol,
-                "side": closed_pos.side,
-                "entry_price": closed_pos.entry_price,
-                "exit_price": curr_price,
-                "leverage": closed_pos.leverage,
-                "margin": closed_pos.margin,
+            state.paper_balance += (p.margin + net_pnl)
+            closed = state.positions.pop(i)
+            state.trade_history.insert(0, {
+                "id": closed.id,
+                "symbol": closed.symbol,
+                "side": closed.side,
+                "entry_price": closed.entry_price,
+                "exit_price": curr_p,
+                "leverage": closed.leverage,
+                "margin": closed.margin,
                 "net_pnl": round(net_pnl, 2),
                 "reason": "Manual Close",
-                "mode": closed_pos.mode,
+                "mode": closed.mode,
                 "closed_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-            }
-            state.trade_history.insert(0, record)
-            return {"status": "CLOSED", "trade": record}
-
+            })
+            return {"status": "CLOSED"}
     raise HTTPException(status_code=404, detail="Position not found")
 
 @app.post("/api/automation/toggle")
-def toggle_auto_bot():
-    if state.emergency_locked:
-        raise HTTPException(status_code=400, detail="Cannot start: Emergency stop is active.")
+def toggle_auto():
     state.auto_bot_running = not state.auto_bot_running
     return {"auto_bot_running": state.auto_bot_running}
 
 @app.post("/api/emergency")
-def emergency_stop():
-    """Cancels all active positions, locks new entries."""
+def emergency():
     state.emergency_locked = True
     state.auto_bot_running = False
-
-    # Close all positions immediately
-    closed_count = 0
+    count = len(state.positions)
     while state.positions:
-        pos = state.positions.pop(0)
-        m = state.markets[pos.symbol]
-        curr_price = m.bid if pos.side == "LONG" else m.ask
-        state.paper_balance += pos.margin
-        closed_count += 1
-
-    return {
-        "status": "EMERGENCY_STOP_EXECUTED",
-        "positions_flattened": closed_count,
-        "trading_locked": True
-    }
+        p = state.positions.pop(0)
+        state.paper_balance += p.margin
+    return {"status": "EMERGENCY_STOP", "closed": count}
 
 @app.post("/api/emergency/reset")
 def reset_emergency():
     state.emergency_locked = False
-    return {"emergency_locked": False, "status": "READY"}
+    return {"status": "READY"}
