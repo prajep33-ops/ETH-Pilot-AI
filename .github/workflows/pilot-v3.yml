@@ -26,143 +26,29 @@ jobs:
           flutter-version: '3.24.3'
           channel: 'stable'
 
-      - name: Generate Clean V3.0 Flutter Project
+      - name: Create Official Flutter V2 Project
         run: |
-          mkdir -p v3_app/lib
-          mkdir -p v3_app/android/app/src/main
+          # 1. Generate compliant modern Flutter project with v2 embedding
+          flutter create --org com.ethpilot --project-name eth_pilot_v3 v3_app
+          cd v3_app
 
-          # 1. pubspec.yaml
-          cat << 'EOF' > v3_app/pubspec.yaml
-          name: eth_pilot_v3
-          description: "ETH Pilot AI V3 Autonomous Futures Terminal"
-          publish_to: 'none'
-          version: 3.0.0+300
+          # 2. Add HTTP package
+          flutter pub add http:^1.2.1
 
-          environment:
-            sdk: '>=3.0.0 <4.0.0'
+          # 3. Add Internet permissions & set App Title in AndroidManifest
+          python3 -c "
+          path = 'android/app/src/main/AndroidManifest.xml'
+          with open(path, 'r') as f:
+              content = f.read()
+          content = content.replace('android:label=\"eth_pilot_v3\"', 'android:label=\"ETH Pilot V3\"')
+          if 'android.permission.INTERNET' not in content:
+              content = content.replace('<application', '<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>\n    <application')
+          with open(path, 'w') as f:
+              f.write(content)
+          "
 
-          dependencies:
-            flutter:
-              sdk: flutter
-            http: ^1.2.1
-
-          flutter:
-            uses-material-design: true
-          EOF
-
-          # 2. AndroidManifest with unique label and internet permissions
-          cat << 'EOF' > v3_app/android/app/src/main/AndroidManifest.xml
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="com.ethpilot.v3">
-              <uses-permission android:name="android.permission.INTERNET"/>
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-              <application
-                  android:label="ETH Pilot V3"
-                  android:name="${applicationName}"
-                  android:icon="@mipmap/ic_launcher">
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true"
-                      android:launchMode="singleTop"
-                      android:theme="@style/LaunchTheme"
-                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
-                      android:hardwareAccelerated="true"
-                      android:windowSoftInputMode="adjustResize">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF
-
-          # 3. Android build.gradle with Version Code 300
-          cat << 'EOF' > v3_app/android/app/build.gradle
-          plugins {
-              id "com.android.application"
-              id "kotlin-android"
-              id "dev.flutter.flutter-gradle-plugin"
-          }
-
-          android {
-              namespace "com.ethpilot.v3"
-              compileSdkVersion 34
-              ndkVersion flutter.ndkVersion
-
-              defaultConfig {
-                  applicationId "com.ethpilot.v3"
-                  minSdkVersion 21
-                  targetSdkVersion 34
-                  versionCode 300
-                  versionName "3.0.0"
-              }
-
-              buildTypes {
-                  release {
-                      signingConfig signingConfigs.debug
-                      minifyEnabled false
-                      shrinkResources false
-                  }
-              }
-          }
-
-          flutter {
-              source '../..'
-          }
-          EOF
-
-          # 4. settings.gradle & root build.gradle
-          cat << 'EOF' > v3_app/android/settings.gradle
-          pluginManagement {
-              def flutterSdkPath = {
-                  def properties = new Properties()
-                  file("local.properties").withInputStream { properties.load(it) }
-                  def flutterSdkPath = properties.getProperty("flutter.sdk")
-                  assert flutterSdkPath != null : "flutter.sdk not set in local.properties"
-                  return flutterSdkPath
-              }()
-
-              includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
-
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-
-          plugins {
-              id "dev.flutter.flutter-plugin-loader" version "1.0.0"
-              id "com.android.application" version "8.2.1" apply false
-              id "org.jetbrains.kotlin.android" version "1.8.22" apply false
-          }
-
-          include ":app"
-          EOF
-
-          cat << 'EOF' > v3_app/android/build.gradle
-          allprojects {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-
-          rootProject.buildDir = '../build'
-          subprojects {
-              project.buildDir = "${rootProject.buildDir}/${project.name}"
-          }
-          subprojects {
-              project.evaluationDependsOn(':app')
-          }
-
-          tasks.register("clean", Delete) {
-              delete rootProject.buildDir
-          }
-          EOF
-
-          # 5. Complete Terminal Code
+      - name: Inject V3.0 Terminal Code
+        run: |
           cat << 'EOF' > v3_app/lib/main.dart
           import 'dart:async';
           import 'dart:convert';
@@ -678,7 +564,6 @@ jobs:
       - name: Build Android Release APK
         working-directory: v3_app
         run: |
-          flutter pub get
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/ETH-Pilot-V3.apk
 
@@ -692,8 +577,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gh release delete v3.0.0 -y || true
           gh release create v3.0.0 \
             v3_app/build/app/outputs/flutter-apk/ETH-Pilot-V3.apk \
             --title "ETH Pilot AI V3.0 Final" \
-            --notes "Direct installable APK for ETH Pilot AI V3.0 (com.ethpilot.v3). Connects to 24/7 cloud server." \
-            --clobber
+            --notes "Direct installable APK for ETH Pilot AI V3.0. Connects to 24/7 cloud server."
