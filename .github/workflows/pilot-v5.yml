@@ -1,0 +1,679 @@
+name: Build ETH Pilot AI V5.0 APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-v5-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.3'
+          channel: 'stable'
+
+      - name: Create Official Flutter Project
+        run: |
+          flutter create --org com.ethpilot --project-name eth_pilot_v5 v5_app
+          cd v5_app
+          flutter pub add http:^1.2.1
+
+          python3 -c "
+          path = 'android/app/src/main/AndroidManifest.xml'
+          with open(path, 'r') as f:
+              content = f.read()
+          content = content.replace('android:label=\"eth_pilot_v5\"', 'android:label=\"ETH Pilot V5\"')
+          if 'android.permission.INTERNET' not in content:
+              content = content.replace('<application', '<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>\n    <application')
+          with open(path, 'w') as f:
+              f.write(content)
+          "
+
+      - name: Inject Complete V5.0 App Code
+        run: |
+          cat << 'EOF' > v5_app/lib/main.dart
+          import 'dart:async';
+          import 'dart:convert';
+          import 'package:flutter/material.dart';
+          import 'package:http/http.dart' as http;
+
+          const String kServerUrl = "https://eth-pilot-ai-production.up.railway.app";
+
+          void main() {
+            runApp(const EthPilotV5App());
+          }
+
+          class EthPilotV5App extends StatelessWidget {
+            const EthPilotV5App({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'ETH Pilot V5',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData.dark().copyWith(
+                  scaffoldBackgroundColor: const Color(0xFF0B0E14),
+                  primaryColor: const Color(0xFF38BDF8),
+                  cardColor: const Color(0xFF151A24),
+                  colorScheme: const ColorScheme.dark(
+                    primary: Color(0xFF38BDF8),
+                    secondary: Color(0xFF22C55E),
+                    surface: Color(0xFF151A24),
+                  ),
+                ),
+                home: const TerminalScreen(),
+              );
+            }
+          }
+
+          class History100Screen extends StatelessWidget {
+            const History100Screen({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text('Last 100 Trades (Audited)'),
+                  backgroundColor: const Color(0xFF151A24),
+                ),
+                body: FutureBuilder<http.Response>(
+                  future: http.get(Uri.parse('$kServerUrl/api/history')),
+                  builder: (context, snap) {
+                    if (snap.connectionState == ConnectionState.waiting) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    if (snap.hasError || snap.data?.statusCode != 200) {
+                      return const Center(child: Text('Failed to load trade audit ledger.'));
+                    }
+                    final List<dynamic> trades = jsonDecode(snap.data!.body);
+                    if (trades.isEmpty) {
+                      return const Center(child: Text('No trades recorded yet.'));
+                    }
+                    return ListView.builder(
+                      itemCount: trades.length,
+                      itemBuilder: (context, i) {
+                        final h = trades[i];
+                        final pnl = (h['pnl_inr'] ?? h['pnl'] ?? 0.0) as num;
+                        final fees = (h['fees_inr'] ?? 0.0) as num;
+                        final isProfit = pnl >= 0;
+
+                        return Container(
+                          margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF151A24),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: const Color(0xFF232B3B)),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Text('${h['symbol']} ${h['side']} ', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                                      Text('(${h['exit_time']})', style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text('Entry: \$${h['entry_price']} | Exit: \$${h['exit_price']}', style: const TextStyle(fontSize: 10, color: Colors.white70)),
+                                  Text('Fees + 18% GST: ₹${fees.toStringAsFixed(2)}', style: const TextStyle(fontSize: 10, color: Color(0xFFF87171))),
+                                ],
+                              ),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Text(
+                                    '${isProfit ? "+" : ""}₹${pnl.toStringAsFixed(2)}',
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: isProfit ? const Color(0xFF22C55E) : const Color(0xFFEF4444)),
+                                  ),
+                                  Text('${h['reason']}', style: const TextStyle(fontSize: 9, color: Colors.white54)),
+                                ],
+                              )
+                            ],
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              );
+            }
+          }
+
+          class TerminalScreen extends StatefulWidget {
+            const TerminalScreen({super.key});
+
+            @override
+            State<TerminalScreen> createState() => _TerminalScreenState();
+          }
+
+          class _TerminalScreenState extends State<TerminalScreen> {
+            bool _connected = false;
+            String _mode = "PAPER";
+            bool _deltaLinked = false;
+            bool _autoRunning = true;
+            double _walletInr = 100000.0;
+            double _totalFeesInr = 0.0;
+            double _ethPrice = 0.0;
+            double _btcPrice = 0.0;
+
+            String _ethTrend = "SYNC";
+            String _btcTrend = "SYNC";
+            double _ethRsi = 50.0;
+            double _btcRsi = 50.0;
+            String _ethReason = "Connecting...";
+            String _btcReason = "Connecting...";
+
+            int _totalTrades = 0;
+            double _winRate = 0.0;
+
+            List<dynamic> _positions = [];
+            List<dynamic> _history = [];
+
+            String _selectedSymbol = "ETHUSD";
+            double _marginInr = 1000.0;
+            double _leverage = 15.0;
+
+            Timer? _poller;
+
+            @override
+            void initState() {
+              super.initState();
+              _fetchState();
+              _poller = Timer.periodic(const Duration(seconds: 3), (_) => _fetchState());
+            }
+
+            @override
+            void dispose() {
+              _poller?.cancel();
+              super.dispose();
+            }
+
+            Future<void> _fetchState() async {
+              try {
+                final resp = await http.get(Uri.parse('$kServerUrl/api/state')).timeout(const Duration(seconds: 4));
+                if (resp.statusCode == 200) {
+                  final data = jsonDecode(resp.body);
+                  if (!mounted) return;
+                  setState(() {
+                    _connected = true;
+                    _mode = data['mode'] ?? "PAPER";
+                    _deltaLinked = data['delta_linked'] ?? false;
+                    _autoRunning = data['auto_bot_running'] ?? false;
+                    _walletInr = (data['wallet_balance_inr'] as num?)?.toDouble() ?? 100000.0;
+                    _totalFeesInr = (data['total_fees_paid_inr'] as num?)?.toDouble() ?? 0.0;
+
+                    final prices = data['prices'] ?? {};
+                    _ethPrice = (prices['ETHUSD'] as num?)?.toDouble() ?? 0.0;
+                    _btcPrice = (prices['BTCUSD'] as num?)?.toDouble() ?? 0.0;
+
+                    final indicators = data['indicators'] ?? {};
+                    final ethI = indicators['ETHUSD'] ?? {};
+                    final btcI = indicators['BTCUSD'] ?? {};
+
+                    _ethTrend = ethI['macro_trend'] ?? "SYNC";
+                    _btcTrend = btcI['macro_trend'] ?? "SYNC";
+                    _ethRsi = (ethI['rsi'] as num?)?.toDouble() ?? 50.0;
+                    _btcRsi = (btcI['rsi'] as num?)?.toDouble() ?? 50.0;
+                    _ethReason = ethI['reason'] ?? "Scanning...";
+                    _btcReason = btcI['reason'] ?? "Scanning...";
+
+                    final stats = data['stats'] ?? {};
+                    _totalTrades = (stats['total_trades'] as num?)?.toInt() ?? 0;
+                    _winRate = (stats['win_rate_pct'] as num?)?.toDouble() ?? 0.0;
+
+                    _positions = data['positions'] ?? [];
+                    _history = data['trade_history'] ?? [];
+                  });
+                }
+              } catch (_) {
+                if (mounted) setState(() => _connected = false);
+              }
+            }
+
+            Future<void> _switchMode(String target) async {
+              try {
+                final resp = await http.post(
+                  Uri.parse('$kServerUrl/api/mode/toggle'),
+                  headers: {'Content-Type': 'application/json'},
+                  body: jsonEncode({"target_mode": target}),
+                );
+                final res = jsonDecode(resp.body);
+                if (resp.statusCode == 200) {
+                  _fetchState();
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res['detail'] ?? 'Error')));
+                }
+              } catch (e) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
+              }
+            }
+
+            void _showLinkDialog() {
+              final keyCtrl = TextEditingController();
+              final secCtrl = TextEditingController();
+
+              showDialog(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  backgroundColor: const Color(0xFF151A24),
+                  title: const Text('Link Delta Exchange India', style: TextStyle(fontSize: 16)),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('Enter API credentials from Delta Exchange India portal:', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: keyCtrl,
+                        decoration: const InputDecoration(labelText: 'Delta API Key', border: OutlineInputBorder()),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: secCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(labelText: 'Delta API Secret', border: OutlineInputBorder()),
+                      ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF16A34A)),
+                      onPressed: () async {
+                        final key = keyCtrl.text.trim();
+                        final sec = secCtrl.text.trim();
+                        if (key.isEmpty || sec.isEmpty) return;
+                        Navigator.pop(ctx);
+                        final resp = await http.post(
+                          Uri.parse('$kServerUrl/api/settings/keys'),
+                          headers: {'Content-Type': 'application/json'},
+                          body: jsonEncode({"api_key": key, "api_secret": sec}),
+                        );
+                        final res = jsonDecode(resp.body);
+                        if (resp.statusCode == 200) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Delta Linked! Live Balance: ₹${res['live_balance_inr']}')),
+                          );
+                          _fetchState();
+                        } else {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(res['detail'] ?? 'Verification Failed')),
+                          );
+                        }
+                      },
+                      child: const Text('Validate & Link', style: TextStyle(color: Colors.white)),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Future<void> _toggleAuto() async {
+              try {
+                await http.post(Uri.parse('$kServerUrl/api/automation/toggle'));
+                _fetchState();
+              } catch (_) {}
+            }
+
+            Future<void> _closePosition(String id) async {
+              try {
+                await http.post(Uri.parse('$kServerUrl/api/positions/close/$id'));
+                _fetchState();
+              } catch (_) {}
+            }
+
+            Future<void> _submitManualTrade(String side) async {
+              try {
+                final body = jsonEncode({
+                  "symbol": _selectedSymbol,
+                  "side": side,
+                  "margin_inr": _marginInr,
+                  "leverage": _leverage,
+                });
+                final resp = await http.post(
+                  Uri.parse('$kServerUrl/api/trade/manual'),
+                  headers: {'Content-Type': 'application/json'},
+                  body: body,
+                );
+                if (resp.statusCode == 200) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Executed $side $_selectedSymbol (${_mode})')),
+                  );
+                  _fetchState();
+                }
+              } catch (e) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Trade Error: $e')));
+              }
+            }
+
+            Future<void> _emergencyFlatten() async {
+              try {
+                await http.post(Uri.parse('$kServerUrl/api/emergency'));
+                _fetchState();
+              } catch (_) {}
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final isLive = _mode == "LIVE";
+
+              return Scaffold(
+                appBar: AppBar(
+                  backgroundColor: const Color(0xFF151A24),
+                  elevation: 0,
+                  title: Row(
+                    children: [
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _connected ? const Color(0xFF22C55E) : const Color(0xFFEF4444),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Text('ETH Pilot', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: isLive ? const Color(0xFFDC2626) : const Color(0xFF0284C7),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(isLive ? 'LIVE REAL' : 'PAPER', style: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.white)),
+                      ),
+                    ],
+                  ),
+                  actions: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text('₹${_walletInr.toStringAsFixed(2)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF38BDF8))),
+                          Text('GST Fees: ₹${_totalFeesInr.toStringAsFixed(2)}', style: const TextStyle(fontSize: 9, color: Color(0xFFF87171))),
+                        ],
+                      ),
+                    )
+                  ],
+                ),
+                body: RefreshIndicator(
+                  onRefresh: _fetchState,
+                  child: ListView(
+                    padding: const EdgeInsets.all(12),
+                    children: [
+                      // Mode Selector & Delta Account Bridge
+                      Row(
+                        children: [
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: _showLinkDialog,
+                              icon: Icon(_deltaLinked ? Icons.check_circle : Icons.link, size: 14, color: _deltaLinked ? Colors.green : Colors.white),
+                              label: Text(_deltaLinked ? 'DELTA LINKED' : 'LINK DELTA', style: const TextStyle(fontSize: 11)),
+                              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton(
+                            onPressed: () => _switchMode(isLive ? 'PAPER' : 'LIVE'),
+                            style: ElevatedButton.styleFrom(backgroundColor: isLive ? const Color(0xFF334155) : const Color(0xFFDC2626)),
+                            child: Text(isLive ? 'TO PAPER' : 'GO LIVE', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Market Row
+                      Row(
+                        children: [
+                          Expanded(child: _marketTile('ETH/USD', _ethPrice, _ethTrend, _ethRsi, _ethReason)),
+                          const SizedBox(width: 10),
+                          Expanded(child: _marketTile('BTC/USD', _btcPrice, _btcTrend, _btcRsi, _btcReason)),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Auto Pilot Status
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(color: const Color(0xFF151A24), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF232B3B))),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text('Quantitative Auto Pilot', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                                Text('Trades: $_totalTrades | Win Rate: ${_winRate.toStringAsFixed(1)}%', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                              ],
+                            ),
+                            ElevatedButton(
+                              onPressed: _toggleAuto,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _autoRunning ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              ),
+                              child: Text(_autoRunning ? 'AUTO: ON' : 'AUTO: OFF', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Manual Terminal
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(color: const Color(0xFF151A24), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF232B3B))),
+                        child: Column(
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text('Manual Execution', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                                DropdownButton<String>(
+                                  value: _selectedSymbol,
+                                  dropdownColor: const Color(0xFF151A24),
+                                  underline: const SizedBox(),
+                                  items: const [
+                                    DropdownMenuItem(value: "ETHUSD", child: Text('ETH/USD', style: TextStyle(fontSize: 12))),
+                                    DropdownMenuItem(value: "BTCUSD", child: Text('BTC/USD', style: TextStyle(fontSize: 12))),
+                                  ],
+                                  onChanged: (val) { if (val != null) setState(() => _selectedSymbol = val); },
+                                ),
+                              ],
+                            ),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text('Margin: ₹${_marginInr.toInt()}', style: const TextStyle(fontSize: 11)),
+                                Text('Leverage: ${_leverage.toInt()}x (Cap: 25x)', style: const TextStyle(fontSize: 11, color: Color(0xFF38BDF8))),
+                              ],
+                            ),
+                            Slider(
+                              value: _leverage,
+                              min: 1.0,
+                              max: 25.0,
+                              divisions: 24,
+                              activeColor: const Color(0xFF38BDF8),
+                              onChanged: (v) => setState(() => _leverage = v),
+                            ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: ElevatedButton(
+                                    onPressed: () => _submitManualTrade('BUY'),
+                                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF16A34A), padding: const EdgeInsets.symmetric(vertical: 8)),
+                                    child: Text('BUY / LONG $_selectedSymbol', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.white)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: ElevatedButton(
+                                    onPressed: () => _submitManualTrade('SELL'),
+                                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626), padding: const EdgeInsets.symmetric(vertical: 8)),
+                                    child: Text('SELL / SHORT $_selectedSymbol', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.white)),
+                                  ),
+                                ),
+                              ],
+                            )
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Active Positions
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(color: const Color(0xFF151A24), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF232B3B))),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Active Positions', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                            const Divider(color: Color(0xFF232B3B)),
+                            if (_positions.isEmpty)
+                              const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Center(child: Text('No active positions.', style: TextStyle(fontSize: 11, color: Colors.white54))))
+                            else
+                              ..._positions.map((p) {
+                                final pnl = (p['unrealized_pnl_inr'] ?? 0.0) as num;
+                                final isPos = pnl >= 0;
+                                return ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text('${p['symbol']} ${p['side']} (${p['leverage']}x)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                  subtitle: Text('Entry: \$${p['entry_price']} | Mark: \$${p['current_price']}', style: const TextStyle(fontSize: 10)),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text('${isPos ? "+" : ""}₹${pnl.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.bold, color: isPos ? Colors.green : Colors.red)),
+                                      IconButton(icon: const Icon(Icons.close, color: Colors.red, size: 16), onPressed: () => _closePosition(p['id'].toString())),
+                                    ],
+                                  ),
+                                );
+                              }),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Recent History with "View All 100"
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(color: const Color(0xFF151A24), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF232B3B))),
+                        child: Column(
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text('Recent Audits (With GST)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                                TextButton(
+                                  onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const History100Screen())),
+                                  child: const Text('VIEW LAST 100', style: TextStyle(fontSize: 11, color: Color(0xFF38BDF8))),
+                                ),
+                              ],
+                            ),
+                            if (_history.isEmpty)
+                              const Padding(padding: EdgeInsets.symmetric(vertical: 6), child: Center(child: Text('No trades recorded yet.', style: TextStyle(fontSize: 11, color: Colors.white54))))
+                            else
+                              ..._history.take(4).map((h) {
+                                final pnl = (h['pnl_inr'] ?? h['pnl'] ?? 0.0) as num;
+                                final fees = (h['fees_inr'] ?? 0.0) as num;
+                                final isPos = pnl >= 0;
+                                return Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 3),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text('${h['symbol']} ${h['side']} (${h['exit_time']})', style: const TextStyle(fontSize: 11)),
+                                      Text('Fee: ₹${fees.toStringAsFixed(1)}', style: const TextStyle(fontSize: 10, color: Color(0xFFF87171))),
+                                      Text('${isPos ? "+" : ""}₹${pnl.toStringAsFixed(2)}', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: isPos ? Colors.green : Colors.red)),
+                                    ],
+                                  ),
+                                );
+                              }),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      ElevatedButton(
+                        onPressed: _emergencyFlatten,
+                        style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626), padding: const EdgeInsets.symmetric(vertical: 10)),
+                        child: const Text('EMERGENCY FLATTEN (CLOSE ALL)', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _marketTile(String sym, double price, String trend, double rsi, String reason) {
+              final isBull = trend.contains("BULLISH");
+              final badgeColor = isBull ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
+
+              return Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(color: const Color(0xFF151A24), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF232B3B))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(sym, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF38BDF8))),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          decoration: BoxDecoration(color: badgeColor.withOpacity(0.2), borderRadius: BorderRadius.circular(4)),
+                          child: Text(trend, style: TextStyle(fontSize: 8, fontWeight: FontWeight.bold, color: badgeColor)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text('\$${price.toStringAsFixed(2)}', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
+                    Text('RSI: ${rsi.toStringAsFixed(1)}', style: const TextStyle(fontSize: 10, color: Colors.white70)),
+                    Text(reason, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9, color: Color(0xFFFDE047))),
+                  ],
+                ),
+              );
+            }
+          }
+          EOF
+
+      - name: Build Android Release APK
+        working-directory: v5_app
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/ETH-Pilot-V5.apk
+
+      - name: Upload Named APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETH-Pilot-V5-Release-APK
+          path: v5_app/build/app/outputs/flutter-apk/ETH-Pilot-V5.apk
+
+      - name: Publish Direct APK to GitHub Releases
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v5.0.0 -y || true
+          gh release create v5.0.0 \
+            v5_app/build/app/outputs/flutter-apk/ETH-Pilot-V5.apk \
+            --title "ETH Pilot AI V5.0 Production Terminal" \
+            --notes "Production build with Delta Exchange India live bridge, 18% GST fee auditing, and persistent 100-trade ledger."
